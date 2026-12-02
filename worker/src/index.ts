@@ -44,7 +44,8 @@ const HEIGHT = 800;
 const ROW_BYTES = WIDTH / 8;
 const STATE_KEY = 'latest_reader_state';
 const MAX_RECENT_EXITS = 5;
-const COVER_TIMEOUT_MS = 10000;
+const COVER_TIMEOUT_MS1 = 5000;
+const COVER_TIMEOUT_MS2 = 10000;
 const MAX_CACHED_COVER_CHARS = 1_500_000;
 
 const fontBuffers = [
@@ -53,12 +54,30 @@ const fontBuffers = [
 	new Uint8Array(fonts[authorFont]),
 ];
 
-// 4x4 Bayer ordered dithering thresholds scaled to 0..255
+// 2x2 Bayer ordered dithering thresholds (4 gray steps, fine micro-pattern)
+const BAYER_2X2 = [
+	[32, 160],
+	[224, 96],
+];
+
+// 4x4 Bayer ordered dithering thresholds (16 gray steps)
 const BAYER_4X4 = [
 	[16, 136, 46, 166],
 	[196, 76, 226, 106],
 	[58, 178, 28, 148],
 	[238, 118, 208, 88],
+];
+
+// 8x8 Bayer ordered dithering thresholds (64 gray steps, smoother shading, larger grid)
+const BAYER_8X8 = [
+	[2, 130, 34, 162, 10, 138, 42, 170],
+	[194, 66, 226, 98, 202, 74, 234, 106],
+	[50, 178, 18, 146, 58, 186, 26, 154],
+	[242, 114, 210, 82, 250, 122, 218, 90],
+	[14, 142, 46, 174, 6, 134, 38, 166],
+	[206, 78, 238, 110, 198, 70, 230, 102],
+	[62, 190, 30, 158, 54, 182, 22, 150],
+	[254, 126, 222, 94, 246, 118, 214, 86],
 ];
 
 let wasmReady: Promise<void> | undefined;
@@ -490,15 +509,19 @@ async function fetchBookCoverDataUri(
 	cachedBookKey?: string,
 	cachedCoverUri?: string,
 ): Promise<CoverFetchResult> {
+	const coverStartMs = Date.now();
 	if (!title || title === 'No Book Open') {
 		return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: false };
 	}
 
 	const bookKey = `${title.toLowerCase().trim()}|||${(author || '').toLowerCase().trim()}`;
 	if (cachedCoverUri && cachedBookKey === bookKey) {
-		console.log('[cover] cache hit', { bookKey });
+		console.log('[cover] cache hit', { bookKey, elapsedMs: Date.now() - coverStartMs });
 		return { coverDataUri: cachedCoverUri, coverStatus: null, fromCache: true, blackCover: false };
 	}
+
+	let searchMs = 0;
+	let imageMs = 0;
 
 	try {
 		const searchUrl = new URL('https://openlibrary.org/search.json');
@@ -508,13 +531,18 @@ async function fetchBookCoverDataUri(
 		}
 		searchUrl.searchParams.set('limit', '1');
 
+		const searchStartMs = Date.now();
+		console.log('[cover] search start', { title, author, timeoutMs: COVER_TIMEOUT_MS1 });
 		const searchRes = await fetchWithTimeout(
 			searchUrl,
 			{ headers: { Accept: 'application/json' } },
-			COVER_TIMEOUT_MS,
+			COVER_TIMEOUT_MS1,
 		);
+		searchMs = Date.now() - searchStartMs;
+		console.log('[cover] search done', { title, author, status: searchRes.status, searchMs });
+
 		if (!searchRes.ok) {
-			console.warn('[cover] search failed', { title, author, status: searchRes.status });
+			console.warn('[cover] search failed', { title, author, status: searchRes.status, searchMs });
 			return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
 		}
 
@@ -523,27 +551,48 @@ async function fetchBookCoverDataUri(
 		};
 		const coverId = searchData.docs?.[0]?.cover_i;
 		if (!coverId) {
-			console.warn('[cover] no cover_i found', { title, author });
+			console.warn('[cover] no cover_i found', { title, author, searchMs });
 			return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
 		}
 
-		console.log('[cover] found cover_i', { title, author, coverId });
+		const imgStartMs = Date.now();
+		console.log('[cover] image fetch start', { title, author, coverId, timeoutMs: COVER_TIMEOUT_MS2 });
 		const imgRes = await fetchWithTimeout(
 			`https://covers.openlibrary.org/b/id/${coverId}-M.jpg`,
 			{},
-			COVER_TIMEOUT_MS,
+			COVER_TIMEOUT_MS2,
 		);
-		console.log('[cover] fetched image', { title, author, coverId, status: imgRes.status });
+		imageMs = Date.now() - imgStartMs;
+		console.log('[cover] image fetch done', { title, author, coverId, status: imgRes.status, imageMs });
 
 		if (!imgRes.ok) {
-			console.warn('[cover] image fetch failed', { title, author, coverId, status: imgRes.status });
+			console.warn('[cover] image fetch failed', {
+				title,
+				author,
+				coverId,
+				status: imgRes.status,
+				searchMs,
+				imageMs,
+			});
 			return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
 		}
 
+		const encodeStartMs = Date.now();
 		const bytes = new Uint8Array(await imgRes.arrayBuffer());
-		console.log('[cover] fetched cover', { title, author, coverId, bytes: bytes.length });
+		const dataUri = `data:image/jpeg;base64,${bytesToBase64(bytes)}`;
+		const encodeMs = Date.now() - encodeStartMs;
+		console.log('[cover] fetched cover', {
+			title,
+			author,
+			coverId,
+			bytes: bytes.length,
+			searchMs,
+			imageMs,
+			encodeMs,
+			totalCoverMs: Date.now() - coverStartMs,
+		});
 		return {
-			coverDataUri: `data:image/jpeg;base64,${bytesToBase64(bytes)}`,
+			coverDataUri: dataUri,
 			coverStatus: null,
 			fromCache: false,
 			blackCover: false,
@@ -552,6 +601,9 @@ async function fetchBookCoverDataUri(
 		console.warn('[cover] fetch threw error', {
 			title,
 			author,
+			searchMs,
+			imageMs,
+			totalCoverMs: Date.now() - coverStartMs,
 			error: error instanceof Error ? error.message : String(error),
 		});
 		return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
@@ -788,11 +840,14 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 	view.setUint8(61, 0);
 	output.fill(0xff);
 
-	// === DITHERING START: 4x4 Bayer ordered dithering (active: lower CPU than error diffusion) ===
+	// === BAYER DITHERING START (active: 4x4 Bayer matrix; swap matrix & mask to test 2x2 or 8x8) ===
+	const matrix = BAYER_4X4;
+	const mask = 3; // 1 for 2x2 (& 1), 3 for 4x4 (& 3), 7 for 8x8 (& 7)
+
 	for (let y = 0; y < height; y++) {
 		const rowOffset = y * width * 4;
 		const outputRow = (height - 1 - y) * ROW_BYTES;
-		const bayerRow = BAYER_4X4[y & 3];
+		const bayerRow = matrix[y & mask];
 
 		for (let x = 0; x < width; x++) {
 			const p = rowOffset + x * 4;
@@ -802,36 +857,23 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 			const blue = pixels[p + 2] * alpha + 255 * (1 - alpha);
 			const lum = 0.299 * red + 0.587 * green + 0.114 * blue;
 
-			if (lum < bayerRow[x & 3]) {
+			if (lum < bayerRow[x & mask]) {
 				output[outputRow + (x >> 3)] &= ~(0x80 >> (x & 7));
 			}
 		}
 	}
-	// === DITHERING END ===
-
-	// === ALTERNATIVE: Fast direct thresholding (lowest CPU, uncomment and return buffer if needed) ===
-	// const THRESHOLD = 128;
-	// for (let y = 0; y < height; y++) {
-	// 	const rowOffset = y * width * 4;
-	// 	const outputRow = (height - 1 - y) * ROW_BYTES;
-	// 	for (let x = 0; x < width; x++) {
-	// 		const p = rowOffset + x * 4;
-	// 		const alpha = pixels[p + 3] / 255;
-	// 		const red = pixels[p] * alpha + 255 * (1 - alpha);
-	// 		const green = pixels[p + 1] * alpha + 255 * (1 - alpha);
-	// 		const blue = pixels[p + 2] * alpha + 255 * (1 - alpha);
-	// 		const lum = 0.299 * red + 0.587 * green + 0.114 * blue;
-	// 		if (lum < THRESHOLD) {
-	// 			output[outputRow + (x >> 3)] &= ~(0x80 >> (x & 7));
-	// 		}
-	// 	}
-	// }
+	// === BAYER DITHERING END ===
 
 	return buffer;
 }
 
 async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
+	const renderStartMs = Date.now();
+	const wasmStartMs = Date.now();
 	await initializeWasm();
+	const wasmMs = Date.now() - wasmStartMs;
+
+	const svgRenderStartMs = Date.now();
 	const renderer = new Resvg(svg, {
 		background: '#ffffff',
 		fitTo: { mode: 'original' },
@@ -843,8 +885,19 @@ async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 		},
 	});
 	const image = renderer.render();
+	const svgRenderMs = Date.now() - svgRenderStartMs;
+
 	try {
-		return createBmp(image.pixels, image.width, image.height);
+		const bmpStartMs = Date.now();
+		const bmp = createBmp(image.pixels, image.width, image.height);
+		const bmpMs = Date.now() - bmpStartMs;
+		console.log('[render] timing', {
+			wasmMs,
+			svgRenderMs,
+			bmpMs,
+			totalRenderMs: Date.now() - renderStartMs,
+		});
+		return bmp;
 	} finally {
 		image.free();
 		renderer.free();
@@ -906,6 +959,7 @@ async function saveStoredReaderState(env: Env, next: StoredReaderState): Promise
 
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
+		const reqStartMs = Date.now();
 		const url = new URL(request.url);
 
 		const queryEntries = Array.from(url.searchParams.entries());
@@ -1062,6 +1116,7 @@ export default {
 					headerEntries,
 				});
 				const bmp = await renderBmpFromSvg(svg);
+				console.log('[debug.bmp] totalMs', Date.now() - reqStartMs);
 				return new Response(bmp, {
 					headers: {
 						'Cache-Control': 'no-store',
@@ -1133,22 +1188,20 @@ export default {
 
 			const percent = resolveDisplayPercent(effectivePercent, effectiveEndPercent);
 
-			// [COMMENTED OUT - ENABLE WHEN DONE DEBUGGING]
 			// Return 503 so the e-reader keeps its existing /sleep.bmp when nothing changed.
 			// Any change to book, percent, or end_percent is considered a change and forces a download.
-			/*
 			const forceDownload = cleanTemplateValue(url.searchParams.get('force')) === '1';
 			const normalizedPercent = percent !== null ? String(percent) : 'none';
 			const normalizedRawPercent = effectivePercent || 'none';
 			const normalizedEndPercent = effectiveEndPercent || 'none';
 			const currentRenderKey = `${effectiveBook}|${normalizedPercent}|${normalizedRawPercent}|${normalizedEndPercent}`;
 			if (!forceDownload && stored?.lastRenderedKey && stored.lastRenderedKey === currentRenderKey) {
+				console.log('[testscreen.bmp] 503 unchanged', { totalMs: Date.now() - reqStartMs });
 				return new Response('Unchanged — skipping e-reader sleep screen download', {
 					status: 503,
 					headers: { 'Cache-Control': 'no-store' },
 				});
 			}
-			*/
 
 			const skipCover = cleanTemplateValue(url.searchParams.get('cover')) === '0';
 			const coverResult: CoverFetchResult = skipCover
@@ -1161,9 +1214,6 @@ export default {
 					);
 
 			const bookKey = `${bookTitle.toLowerCase().trim()}|||${(bookAuthor || '').toLowerCase().trim()}`;
-			const normalizedPercent = percent !== null ? String(percent) : 'none';
-			const normalizedRawPercent = effectivePercent || 'none';
-			const normalizedEndPercent = effectiveEndPercent || 'none';
 			const nextRenderKey = `${effectiveBook}|${normalizedPercent}|${normalizedRawPercent}|${normalizedEndPercent}`;
 			const shouldPersistCover =
 				Boolean(coverResult.coverDataUri) &&
@@ -1207,6 +1257,7 @@ export default {
 			});
 
 			const bmp = await renderBmpFromSvg(svg);
+			console.log('[testscreen.bmp] 200 ok', { totalMs: Date.now() - reqStartMs });
 			return new Response(bmp, {
 				headers: {
 					'Cache-Control': 'no-store',
@@ -1214,7 +1265,7 @@ export default {
 				},
 			});
 		} catch (error) {
-			console.error('Test screen generation failed', error);
+			console.error('Test screen generation failed', { totalMs: Date.now() - reqStartMs, error });
 			const fallbackSvg = buildTestScreenSvg({
 				dateStr,
 				timeStr,
