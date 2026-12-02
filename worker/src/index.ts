@@ -1,23 +1,24 @@
 import { Resvg, initWasm } from '@resvg/resvg-wasm';
 import resvgWasm from '@resvg/resvg-wasm/index_bg.wasm';
-import barrioFont from './Barrio-Regular.ttf';
-import interFont from './InterVariable.ttf';
-import libreFont from './LibreBaskerville-Regular.ttf';
-import newsreaderFont from './Newsreader-VariableFont_opsz,wght.ttf';
-import playfairFont from './PlayfairDisplay-VariableFont_wght.ttf';
-import berfshireFont from './BerkshireSwash-Regular.ttf';
+
 import abrilfatfaceFont from './AbrilFatface-Regular.ttf';
-import vollkornFont from './Vollkorn-VariableFont_wght.ttf';
+// import barrioFont from './Barrio-Regular.ttf';
+import berfshireFont from './BerkshireSwash-Regular.ttf';
+import interFont from './InterVariable.ttf';
+// import libreFont from './LibreBaskerville-Regular.ttf';
+// import newsreaderFont from './Newsreader-VariableFont_opsz,wght.ttf';
+// import playfairFont from './PlayfairDisplay-VariableFont_wght.ttf';
+// import vollkornFont from './Vollkorn-VariableFont_wght.ttf';
 
 const fonts = {
 	'Abril Fatface': abrilfatfaceFont,
+	// 'Barrio': barrioFont,
 	'Berkshire Swash': berfshireFont,
-	'Newsreader': newsreaderFont,
-	'Barrio': barrioFont,
 	'Inter': interFont,
-	'Libre Baskerville': libreFont,
-	'Playfair Display': playfairFont,
-	'Vollkorn': vollkornFont,
+	// 'Libre Baskerville': libreFont,
+	// 'Newsreader': newsreaderFont,
+	// 'Playfair Display': playfairFont,
+	// 'Vollkorn': vollkornFont,
 };
 
 const normalFont = 'Inter';
@@ -53,7 +54,8 @@ const HEIGHT = 800;
 const ROW_BYTES = WIDTH / 8;
 const STATE_KEY = 'latest_reader_state';
 const MAX_RECENT_EXITS = 5;
-const COVER_TIMEOUT_MS = 2500;
+// const COVER_TIMEOUT_MS = 5000;
+const COVER_TIMEOUT_MS = 10000;
 const MAX_CACHED_COVER_CHARS = 1_500_000;
 
 let wasmReady: Promise<void> | undefined;
@@ -482,6 +484,7 @@ async function fetchBookCoverDataUri(
 
 	const bookKey = `${title.toLowerCase().trim()}|||${(author || '').toLowerCase().trim()}`;
 	if (cachedCoverUri && cachedBookKey === bookKey) {
+		console.log('[cover] cache hit', { bookKey });
 		return { coverDataUri: cachedCoverUri, coverStatus: null, fromCache: true, blackCover: false };
 	}
 
@@ -499,7 +502,7 @@ async function fetchBookCoverDataUri(
 			COVER_TIMEOUT_MS,
 		);
 		if (!searchRes.ok) {
-			// API returned an error (e.g., 503): render a solid black cover instead of failing
+			console.warn('[cover] search failed', { title, author, status: searchRes.status });
 			return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
 		}
 
@@ -508,32 +511,42 @@ async function fetchBookCoverDataUri(
 		};
 		const coverId = searchData.docs?.[0]?.cover_i;
 		if (!coverId) {
+			console.warn('[cover] no cover_i found', { title, author });
 			return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
 		}
-
+		console.log('[cover] found cover_i', { title, author, coverId });
 		const imgRes = await fetchWithTimeout(
-			`https://covers.openlibrary.org/b/id/${coverId}-L.jpg`,
+			`https://covers.openlibrary.org/b/id/${coverId}-M.jpg`,
+			// `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`,
 			{},
 			COVER_TIMEOUT_MS,
 		);
+		console.log('[cover] fetched image', { title, author, coverId, status: imgRes.status });
+
 		if (!imgRes.ok) {
+			console.warn('[cover] image fetch failed', { title, author, coverId, status: imgRes.status });
 			return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
 		}
 
 		const bytes = new Uint8Array(await imgRes.arrayBuffer());
-		// const bytes = new Uint8Array(new ArrayBuffer(0)); // Placeholder for testing without actual fetch
 		let binary = '';
 		const chunkSize = 0x8000;
 		for (let i = 0; i < bytes.length; i += chunkSize) {
 			binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
 		}
+		console.log('[cover] fetched cover', { title, author, coverId, bytes: bytes.length });
 		return {
 			coverDataUri: `data:image/jpeg;base64,${btoa(binary)}`,
 			coverStatus: null,
 			fromCache: false,
 			blackCover: false,
 		};
-	} catch {
+	} catch (error) {
+		console.warn('[cover] fetch threw error', {
+			title,
+			author,
+			error: error instanceof Error ? error.message : String(error),
+		});
 		return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
 	}
 }
@@ -1111,16 +1124,20 @@ export default {
 
 			// [COMMENTED OUT - ENABLE WHEN DONE DEBUGGING]
 			// Return 503 so the e-reader keeps its existing /sleep.bmp when nothing changed.
-			
-			// const forceDownload = cleanTemplateValue(url.searchParams.get('force')) === '1';
-			// const currentRenderKey = `${effectiveBook}|${percent ?? 'none'}|${effectiveEndPercent || 'none'}`;
-			// if (!forceDownload && stored?.lastRenderedKey && stored.lastRenderedKey === currentRenderKey) {
-			// 	return new Response('Unchanged — skipping e-reader sleep screen download', {
-			// 		status: 503,
-			// 		headers: { 'Cache-Control': 'no-store' },
-			// 	});
-			// }
-			// console.log(url.searchParams.toString(), { effectiveBook, bookTitle, bookAuthor, percent, effectiveEndPercent });
+			// Any change to book, percent, or end_percent is considered a change and forces a download.
+			/*
+			const forceDownload = cleanTemplateValue(url.searchParams.get('force')) === '1';
+			const normalizedPercent = percent !== null ? String(percent) : 'none';
+			const normalizedRawPercent = effectivePercent || 'none';
+			const normalizedEndPercent = effectiveEndPercent || 'none';
+			const currentRenderKey = `${effectiveBook}|${normalizedPercent}|${normalizedRawPercent}|${normalizedEndPercent}`;
+			if (!forceDownload && stored?.lastRenderedKey && stored.lastRenderedKey === currentRenderKey) {
+				return new Response('Unchanged — skipping e-reader sleep screen download', {
+					status: 503,
+					headers: { 'Cache-Control': 'no-store' },
+				});
+			}
+			*/
 
 			const skipCover = cleanTemplateValue(url.searchParams.get('cover')) === '0';
 			const coverResult: CoverFetchResult = skipCover
@@ -1133,7 +1150,10 @@ export default {
 					);
 
 			const bookKey = `${bookTitle.toLowerCase().trim()}|||${(bookAuthor || '').toLowerCase().trim()}`;
-			const nextRenderKey = `${effectiveBook}|${percent ?? 'none'}|${effectiveEndPercent || 'none'}`;
+			const normalizedPercent = percent !== null ? String(percent) : 'none';
+			const normalizedRawPercent = effectivePercent || 'none';
+			const normalizedEndPercent = effectiveEndPercent || 'none';
+			const nextRenderKey = `${effectiveBook}|${normalizedPercent}|${normalizedRawPercent}|${normalizedEndPercent}`;
 			const shouldPersistCover =
 				Boolean(coverResult.coverDataUri) &&
 				!coverResult.fromCache &&
@@ -1141,13 +1161,25 @@ export default {
 				!coverResult.blackCover &&
 				(coverResult.coverDataUri?.length ?? 0) <= MAX_CACHED_COVER_CHARS;
 
-			if (stored && (shouldPersistCover || stored.lastRenderedKey !== nextRenderKey)) {
+			if (shouldPersistCover || (stored && stored.lastRenderedKey !== nextRenderKey)) {
+				const baseState: StoredReaderState = stored ?? {
+					book: effectiveBook,
+					percent: effectivePercent,
+					endPercent: effectiveEndPercent,
+					ts: '',
+					updatedAt: new Date().toISOString(),
+					recentExits: [],
+				};
 				await saveStoredReaderState(env, {
-					...stored,
-					coverBookKey: shouldPersistCover ? bookKey : stored.coverBookKey,
+					...baseState,
+					book: baseState.book || effectiveBook,
+					percent: baseState.percent || effectivePercent,
+					endPercent: baseState.endPercent || effectiveEndPercent,
+					updatedAt: new Date().toISOString(),
+					coverBookKey: shouldPersistCover ? bookKey : baseState.coverBookKey,
 					lastCoverDataUri: shouldPersistCover
 						? (coverResult.coverDataUri ?? undefined)
-						: stored.lastCoverDataUri,
+						: baseState.lastCoverDataUri,
 					lastRenderedKey: nextRenderKey,
 				});
 			}
