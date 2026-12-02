@@ -2,6 +2,23 @@ import { Resvg, initWasm } from '@resvg/resvg-wasm';
 import resvgWasm from '@resvg/resvg-wasm/index_bg.wasm';
 import barrioFont from './Barrio-Regular.ttf';
 import interFont from './InterVariable.ttf';
+import libreFont from './LibreBaskerville-Regular.ttf';
+import newsreaderFont from './Newsreader-VariableFont_opsz,wght.ttf';
+import playfairFont from './PlayfairDisplay-VariableFont_wght.ttf';
+import berfshireFont from './BerkshireSwash-Regular.ttf';
+
+const fonts = [
+	{ name: 'Berkshire Swash', data: new Uint8Array(berfshireFont) },
+	{ name: 'Newsreader', data: new Uint8Array(newsreaderFont) },
+	{ name: 'Barrio', data: new Uint8Array(barrioFont) },
+	{ name: 'Inter', data: new Uint8Array(interFont) },
+	{ name: 'Libre Baskerville', data: new Uint8Array(libreFont) },
+	{ name: 'Playfair Display', data: new Uint8Array(playfairFont) },
+];
+
+const normalFont = fonts[1];
+const titleFont = fonts[0];
+const authorFont = fonts[5];
 
 interface Env {
 	READER_STATE?: KVNamespace;
@@ -301,14 +318,14 @@ function buildTestScreenSvg(data: ScreenPayload): string {
 	titleLines.forEach((line, index) => {
 		const lineY = firstTitleY + index * titleLineHeight;
 		svgParts.push(
-			`<text x="${margin}" y="${lineY}" font-family="Barrio" font-size="${titleFontSize}" font-weight="400" fill="#000000">${escapeXml(line)}</text>`,
+			`<text x="${margin}" y="${lineY}" font-family="${titleFont.name}" font-size="${titleFontSize}" font-weight="400" fill="#000000">${escapeXml(line)}</text>`,
 		);
 	});
 
 	if (data.bookAuthor) {
 		const authorText = wrapText(data.bookAuthor, 38, 1)[0] ?? data.bookAuthor;
 		svgParts.push(
-			`<text x="${margin}" y="${authorY}" font-family="Inter" font-size="20" font-weight="600" fill="#000000">${escapeXml(authorText)}</text>`,
+			`<text x="${margin}" y="${authorY}" font-family="${authorFont.name}" font-size="20" font-weight="600" fill="#000000">${escapeXml(authorText)}</text>`,
 		);
 	}
 
@@ -319,8 +336,8 @@ function buildTestScreenSvg(data: ScreenPayload): string {
 		const fillWidth = Math.round((innerWidth * clamped) / 100);
 
 		svgParts.push(
-			`<text x="${margin}" y="${progressLabelY}" font-family="Inter" font-size="15" font-weight="700" fill="#000000">${rounded}%</text>`,
-			`<text x="${WIDTH - margin}" y="${progressLabelY}" text-anchor="end" font-family="Inter" font-size="14" font-weight="500" fill="#000000">${escapeXml(caption)}</text>`,
+			`<text x="${margin}" y="${progressLabelY}" font-family="${normalFont}" font-size="15" font-weight="700" fill="#000000">${rounded}%</text>`,
+			`<text x="${WIDTH - margin}" y="${progressLabelY}" text-anchor="end" font-family="${normalFont}" font-size="14" font-weight="500" fill="#000000">${escapeXml(caption)}</text>`,
 			`<rect x="${margin}" y="${progressBarY}" width="${innerWidth}" height="${progressBarHeight}" fill="#d4d4d4"/>`,
 		);
 		if (fillWidth > 0) {
@@ -332,8 +349,8 @@ function buildTestScreenSvg(data: ScreenPayload): string {
 
 	svgParts.push(
 		`<line x1="${margin}" y1="${footerLineY}" x2="${WIDTH - margin}" y2="${footerLineY}" stroke="#000000" stroke-width="1.5"/>`,
-		`<text x="${margin}" y="${footerTextY}" font-family="Inter" font-size="14" font-weight="700" fill="#000000">${escapeXml(data.dateStr)}</text>`,
-		`<text x="${WIDTH - margin}" y="${footerTextY}" text-anchor="end" font-family="Inter" font-size="13" font-weight="500" fill="#000000">${escapeXml(data.timeStr)}</text>`,
+		`<text x="${margin}" y="${footerTextY}" font-family="${normalFont}" font-size="14" font-weight="700" fill="#000000">${escapeXml(data.dateStr)}</text>`,
+		`<text x="${WIDTH - margin}" y="${footerTextY}" text-anchor="end" font-family="${normalFont}" font-size="13" font-weight="500" fill="#000000">${escapeXml(data.timeStr)}</text>`,
 	);
 
 	svgParts.push(`</svg>`);
@@ -355,11 +372,11 @@ function buildDebugScreenSvg(params: {
 	const svgParts: string[] = [
 		`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
 		`<rect width="${WIDTH}" height="${HEIGHT}" fill="#ffffff"/>`,
-		`<text x="${margin}" y="${y}" font-family="Inter" font-size="18" font-weight="800" fill="#000000">SLEEP DEBUG (${escapeXml(params.method)} ${escapeXml(params.path)})</text>`,
+		`<text x="${margin}" y="${y}" font-family="${titleFont.name}" font-size="18" font-weight="800" fill="#000000">SLEEP DEBUG (${escapeXml(params.method)} ${escapeXml(params.path)})</text>`,
 	];
 	y += 20;
 	svgParts.push(
-		`<text x="${margin}" y="${y}" font-family="Inter" font-size="11" font-weight="600" fill="#000000">${escapeXml(params.timeStr)}</text>`,
+		`<text x="${margin}" y="${y}" font-family="${normalFont}" font-size="11" font-weight="600" fill="#000000">${escapeXml(params.timeStr)}</text>`,
 	);
 	y += 12;
 	svgParts.push(
@@ -371,7 +388,7 @@ function buildDebugScreenSvg(params: {
 		for (const line of lines) {
 			if (y > HEIGHT - 14) return false;
 			svgParts.push(
-				`<text x="${margin}" y="${y}" font-family="Inter" font-size="${fontSize}" font-weight="500" fill="#000000">${escapeXml(line)}</text>`,
+				`<text x="${margin}" y="${y}" font-family="${normalFont}" font-size="${fontSize}" font-weight="500" fill="#000000">${escapeXml(line)}</text>`,
 			);
 			y += lineHeight;
 		}
@@ -381,7 +398,7 @@ function buildDebugScreenSvg(params: {
 	const renderSection = (title: string, rows: string[]) => {
 		if (y > HEIGHT - 24) return;
 		svgParts.push(
-			`<text x="${margin}" y="${y}" font-family="Inter" font-size="12" font-weight="800" fill="#000000" letter-spacing="0.8">${escapeXml(title)}</text>`,
+			`<text x="${margin}" y="${y}" font-family="${titleFont.name}" font-size="12" font-weight="800" fill="#000000" letter-spacing="0.8">${escapeXml(title)}</text>`,
 		);
 		y += 15;
 
@@ -484,6 +501,7 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 	return buffer;
 }
 
+
 async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 	await initializeWasm();
 	const renderer = new Resvg(svg, {
@@ -491,7 +509,8 @@ async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 		fitTo: { mode: 'original' },
 		font: {
 			defaultFontFamily: 'Inter',
-			fontBuffers: [new Uint8Array(interFont), new Uint8Array(barrioFont)],
+			// fontBuffers: [new Uint8Array(interFont), new Uint8Array(barrioFont)],
+			fontBuffers: [new Uint8Array(authorFont.data), new Uint8Array(titleFont.data), new Uint8Array(normalFont.data)],
 			loadSystemFonts: false,
 			sansSerifFamily: 'Inter',
 		},
