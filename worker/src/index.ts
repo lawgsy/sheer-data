@@ -6,19 +6,23 @@ import libreFont from './LibreBaskerville-Regular.ttf';
 import newsreaderFont from './Newsreader-VariableFont_opsz,wght.ttf';
 import playfairFont from './PlayfairDisplay-VariableFont_wght.ttf';
 import berfshireFont from './BerkshireSwash-Regular.ttf';
+import abrilfatfaceFont from './AbrilFatface-Regular.ttf';
+import vollkornFont from './Vollkorn-VariableFont_wght.ttf';
 
-const fonts = [
-	{ name: 'Berkshire Swash', data: new Uint8Array(berfshireFont) },
-	{ name: 'Newsreader', data: new Uint8Array(newsreaderFont) },
-	{ name: 'Barrio', data: new Uint8Array(barrioFont) },
-	{ name: 'Inter', data: new Uint8Array(interFont) },
-	{ name: 'Libre Baskerville', data: new Uint8Array(libreFont) },
-	{ name: 'Playfair Display', data: new Uint8Array(playfairFont) },
-];
+const fonts = {
+	'Abril Fatface': abrilfatfaceFont,
+	'Berkshire Swash': berfshireFont,
+	'Newsreader': newsreaderFont,
+	'Barrio': barrioFont,
+	'Inter': interFont,
+	'Libre Baskerville': libreFont,
+	'Playfair Display': playfairFont,
+	'Vollkorn': vollkornFont,
+};
 
-const normalFont = fonts[1];
-const titleFont = fonts[0];
-const authorFont = fonts[5];
+const normalFont = 'Inter';
+const titleFont = 'Abril Fatface';
+const authorFont = 'Vollkorn';
 
 interface Env {
 	READER_STATE?: KVNamespace;
@@ -318,14 +322,14 @@ function buildTestScreenSvg(data: ScreenPayload): string {
 	titleLines.forEach((line, index) => {
 		const lineY = firstTitleY + index * titleLineHeight;
 		svgParts.push(
-			`<text x="${margin}" y="${lineY}" font-family="${titleFont.name}" font-size="${titleFontSize}" font-weight="400" fill="#000000">${escapeXml(line)}</text>`,
+			`<text x="${margin}" y="${lineY}" font-family="${titleFont}" font-size="${titleFontSize}" font-weight="400" fill="#000000">${escapeXml(line)}</text>`,
 		);
 	});
 
 	if (data.bookAuthor) {
 		const authorText = wrapText(data.bookAuthor, 38, 1)[0] ?? data.bookAuthor;
 		svgParts.push(
-			`<text x="${margin}" y="${authorY}" font-family="${authorFont.name}" font-size="20" font-weight="600" fill="#000000">${escapeXml(authorText)}</text>`,
+			`<text x="${margin}" y="${authorY}" font-family="${authorFont}" font-size="20" font-weight="600" fill="#000000">${escapeXml(authorText)}</text>`,
 		);
 	}
 
@@ -372,7 +376,7 @@ function buildDebugScreenSvg(params: {
 	const svgParts: string[] = [
 		`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
 		`<rect width="${WIDTH}" height="${HEIGHT}" fill="#ffffff"/>`,
-		`<text x="${margin}" y="${y}" font-family="${titleFont.name}" font-size="18" font-weight="800" fill="#000000">SLEEP DEBUG (${escapeXml(params.method)} ${escapeXml(params.path)})</text>`,
+		`<text x="${margin}" y="${y}" font-family="${titleFont}" font-size="18" font-weight="800" fill="#000000">SLEEP DEBUG (${escapeXml(params.method)} ${escapeXml(params.path)})</text>`,
 	];
 	y += 20;
 	svgParts.push(
@@ -398,7 +402,7 @@ function buildDebugScreenSvg(params: {
 	const renderSection = (title: string, rows: string[]) => {
 		if (y > HEIGHT - 24) return;
 		svgParts.push(
-			`<text x="${margin}" y="${y}" font-family="${titleFont.name}" font-size="12" font-weight="800" fill="#000000" letter-spacing="0.8">${escapeXml(title)}</text>`,
+			`<text x="${margin}" y="${y}" font-family="${titleFont}" font-size="12" font-weight="800" fill="#000000" letter-spacing="0.8">${escapeXml(title)}</text>`,
 		);
 		y += 15;
 
@@ -510,7 +514,7 @@ async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 		font: {
 			defaultFontFamily: 'Inter',
 			// fontBuffers: [new Uint8Array(interFont), new Uint8Array(barrioFont)],
-			fontBuffers: [new Uint8Array(authorFont.data), new Uint8Array(titleFont.data), new Uint8Array(normalFont.data)],
+			fontBuffers: [new Uint8Array(fonts[normalFont]), new Uint8Array(fonts[titleFont]), new Uint8Array(fonts[authorFont])],
 			loadSystemFonts: false,
 			sansSerifFamily: 'Inter',
 		},
