@@ -41,8 +41,6 @@ interface StoredReaderState {
 
 const WIDTH = 480;
 const HEIGHT = 800;
-const RENDER_WIDTH = WIDTH / 2;
-const RENDER_HEIGHT = HEIGHT / 2;
 const ROW_BYTES = WIDTH / 8;
 const STATE_KEY = 'latest_reader_state';
 const MAX_RECENT_EXITS = 5;
@@ -53,6 +51,14 @@ const fontBuffers = [
 	new Uint8Array(fonts[normalFont]),
 	new Uint8Array(fonts[titleFont]),
 	new Uint8Array(fonts[authorFont]),
+];
+
+// 4x4 Bayer ordered dithering thresholds scaled to 0..255
+const BAYER_4X4 = [
+	[16, 136, 46, 166],
+	[196, 76, 226, 106],
+	[58, 178, 28, 148],
+	[238, 118, 208, 88],
 ];
 
 let wasmReady: Promise<void> | undefined;
@@ -580,7 +586,7 @@ function buildTestScreenSvg(data: ScreenPayload): string {
 	const barFillColor = data.blackCover ? '#ffffff' : '#000000';
 
 	const svgParts: string[] = [
-		`<svg xmlns="http://www.w3.org/2000/svg" width="${RENDER_WIDTH}" height="${RENDER_HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
 		`<defs>`,
 		`<linearGradient id="bottomFade" x1="0" y1="0" x2="0" y2="1">`,
 		`<stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>`,
@@ -673,7 +679,7 @@ function buildDebugScreenSvg(params: {
 	let y = 32;
 
 	const svgParts: string[] = [
-		`<svg xmlns="http://www.w3.org/2000/svg" width="${RENDER_WIDTH}" height="${RENDER_HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
 		`<rect width="${WIDTH}" height="${HEIGHT}" fill="#ffffff"/>`,
 		`<text x="${margin}" y="${y}" font-family="${titleFont}" font-size="18" font-weight="800" fill="#000000">SLEEP DEBUG (${escapeXml(params.method)} ${escapeXml(params.path)})</text>`,
 	];
@@ -751,12 +757,12 @@ function buildDebugScreenSvg(params: {
 	return svgParts.join('');
 }
 
-function createBmpFromHalfRes(pixels: Uint8Array, width: number, height: number): ArrayBuffer {
-	if (width !== RENDER_WIDTH || height !== RENDER_HEIGHT || pixels.length !== width * height * 4) {
+function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuffer {
+	if (width !== WIDTH || height !== HEIGHT || pixels.length !== width * height * 4) {
 		throw new Error(`Unexpected rendered image size: ${width}x${height}`);
 	}
 
-	const pixelDataSize = ROW_BYTES * HEIGHT;
+	const pixelDataSize = ROW_BYTES * height;
 	const buffer = new ArrayBuffer(62 + pixelDataSize);
 	const view = new DataView(buffer);
 	const output = new Uint8Array(buffer, 62);
@@ -766,8 +772,8 @@ function createBmpFromHalfRes(pixels: Uint8Array, width: number, height: number)
 	view.setUint32(2, buffer.byteLength, true);
 	view.setUint32(10, 62, true);
 	view.setUint32(14, 40, true);
-	view.setInt32(18, WIDTH, true);
-	view.setInt32(22, HEIGHT, true);
+	view.setInt32(18, width, true);
+	view.setInt32(22, height, true);
 	view.setUint16(26, 1, true);
 	view.setUint16(28, 1, true);
 	view.setUint32(46, 2, true);
@@ -782,11 +788,32 @@ function createBmpFromHalfRes(pixels: Uint8Array, width: number, height: number)
 	view.setUint8(61, 0);
 	output.fill(0xff);
 
-	// === DITHERING START (Floyd-Steinberg error diffusion) ===
-	// To use simple thresholding instead (lower CPU, no error diffusion):
+	// === DITHERING START: 4x4 Bayer ordered dithering (active: lower CPU than error diffusion) ===
+	for (let y = 0; y < height; y++) {
+		const rowOffset = y * width * 4;
+		const outputRow = (height - 1 - y) * ROW_BYTES;
+		const bayerRow = BAYER_4X4[y & 3];
+
+		for (let x = 0; x < width; x++) {
+			const p = rowOffset + x * 4;
+			const alpha = pixels[p + 3] / 255;
+			const red = pixels[p] * alpha + 255 * (1 - alpha);
+			const green = pixels[p + 1] * alpha + 255 * (1 - alpha);
+			const blue = pixels[p + 2] * alpha + 255 * (1 - alpha);
+			const lum = 0.299 * red + 0.587 * green + 0.114 * blue;
+
+			if (lum < bayerRow[x & 3]) {
+				output[outputRow + (x >> 3)] &= ~(0x80 >> (x & 7));
+			}
+		}
+	}
+	// === DITHERING END ===
+
+	// === ALTERNATIVE: Fast direct thresholding (lowest CPU, uncomment and return buffer if needed) ===
 	// const THRESHOLD = 128;
 	// for (let y = 0; y < height; y++) {
 	// 	const rowOffset = y * width * 4;
+	// 	const outputRow = (height - 1 - y) * ROW_BYTES;
 	// 	for (let x = 0; x < width; x++) {
 	// 		const p = rowOffset + x * 4;
 	// 		const alpha = pixels[p + 3] / 255;
@@ -795,59 +822,10 @@ function createBmpFromHalfRes(pixels: Uint8Array, width: number, height: number)
 	// 		const blue = pixels[p + 2] * alpha + 255 * (1 - alpha);
 	// 		const lum = 0.299 * red + 0.587 * green + 0.114 * blue;
 	// 		if (lum < THRESHOLD) {
-	// 			const x0 = x * 2;
-	// 			const y0 = y * 2;
-	// 			for (let dy = 0; dy < 2; dy++) {
-	// 				const outRow = (HEIGHT - 1 - (y0 + dy)) * ROW_BYTES;
-	// 				for (let dx = 0; dx < 2; dx++) {
-	// 					const px = x0 + dx;
-	// 					output[outRow + (px >> 3)] &= ~(0x80 >> (px & 7));
-	// 				}
-	// 			}
+	// 			output[outputRow + (x >> 3)] &= ~(0x80 >> (x & 7));
 	// 		}
 	// 	}
 	// }
-	// return buffer;
-
-	const lumBuffer = new Float32Array(width * height);
-	for (let i = 0; i < width * height; i++) {
-		const p = i * 4;
-		const alpha = pixels[p + 3] / 255;
-		const red = pixels[p] * alpha + 255 * (1 - alpha);
-		const green = pixels[p + 1] * alpha + 255 * (1 - alpha);
-		const blue = pixels[p + 2] * alpha + 255 * (1 - alpha);
-		lumBuffer[i] = 0.299 * red + 0.587 * green + 0.114 * blue;
-	}
-
-	for (let y = 0; y < height; y++) {
-		for (let x = 0; x < width; x++) {
-			const idx = y * width + x;
-			const oldVal = lumBuffer[idx];
-			const isBlack = oldVal < 128;
-			const newVal = isBlack ? 0 : 255;
-			const err = oldVal - newVal;
-
-			if (isBlack) {
-				const x0 = x * 2;
-				const y0 = y * 2;
-				for (let dy = 0; dy < 2; dy++) {
-					const outRow = (HEIGHT - 1 - (y0 + dy)) * ROW_BYTES;
-					for (let dx = 0; dx < 2; dx++) {
-						const px = x0 + dx;
-						output[outRow + (px >> 3)] &= ~(0x80 >> (px & 7));
-					}
-				}
-			}
-
-			if (x + 1 < width) lumBuffer[idx + 1] += err * (7 / 16);
-			if (y + 1 < height) {
-				if (x > 0) lumBuffer[idx + width - 1] += err * (3 / 16);
-				lumBuffer[idx + width] += err * (5 / 16);
-				if (x + 1 < width) lumBuffer[idx + width + 1] += err * (1 / 16);
-			}
-		}
-	}
-	// === DITHERING END ===
 
 	return buffer;
 }
@@ -856,7 +834,7 @@ async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 	await initializeWasm();
 	const renderer = new Resvg(svg, {
 		background: '#ffffff',
-		fitTo: { mode: 'width', value: RENDER_WIDTH },
+		fitTo: { mode: 'original' },
 		font: {
 			defaultFontFamily: 'Inter',
 			fontBuffers,
@@ -866,7 +844,7 @@ async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 	});
 	const image = renderer.render();
 	try {
-		return createBmpFromHalfRes(image.pixels, image.width, image.height);
+		return createBmp(image.pixels, image.width, image.height);
 	} finally {
 		image.free();
 		renderer.free();
