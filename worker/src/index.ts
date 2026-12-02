@@ -2,23 +2,13 @@ import { Resvg, initWasm } from '@resvg/resvg-wasm';
 import resvgWasm from '@resvg/resvg-wasm/index_bg.wasm';
 
 import abrilfatfaceFont from './AbrilFatface-Regular.ttf';
-// import barrioFont from './Barrio-Regular.ttf';
 import berfshireFont from './BerkshireSwash-Regular.ttf';
 import interFont from './InterVariable.ttf';
-// import libreFont from './LibreBaskerville-Regular.ttf';
-// import newsreaderFont from './Newsreader-VariableFont_opsz,wght.ttf';
-// import playfairFont from './PlayfairDisplay-VariableFont_wght.ttf';
-// import vollkornFont from './Vollkorn-VariableFont_wght.ttf';
 
 const fonts = {
 	'Abril Fatface': abrilfatfaceFont,
-	// 'Barrio': barrioFont,
 	'Berkshire Swash': berfshireFont,
 	'Inter': interFont,
-	// 'Libre Baskerville': libreFont,
-	// 'Newsreader': newsreaderFont,
-	// 'Playfair Display': playfairFont,
-	// 'Vollkorn': vollkornFont,
 };
 
 const normalFont = 'Inter';
@@ -51,12 +41,19 @@ interface StoredReaderState {
 
 const WIDTH = 480;
 const HEIGHT = 800;
+const RENDER_WIDTH = WIDTH / 2;
+const RENDER_HEIGHT = HEIGHT / 2;
 const ROW_BYTES = WIDTH / 8;
 const STATE_KEY = 'latest_reader_state';
 const MAX_RECENT_EXITS = 5;
-// const COVER_TIMEOUT_MS = 5000;
 const COVER_TIMEOUT_MS = 10000;
 const MAX_CACHED_COVER_CHARS = 1_500_000;
+
+const fontBuffers = [
+	new Uint8Array(fonts[normalFont]),
+	new Uint8Array(fonts[titleFont]),
+	new Uint8Array(fonts[authorFont]),
+];
 
 let wasmReady: Promise<void> | undefined;
 let memoryStateFallback: StoredReaderState | null = null;
@@ -465,6 +462,15 @@ async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit, tim
 	}
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+	let binary = '';
+	const chunkSize = 0x8000;
+	for (let i = 0; i < bytes.length; i += chunkSize) {
+		binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize) as unknown as number[]);
+	}
+	return btoa(binary);
+}
+
 interface CoverFetchResult {
 	coverDataUri: string | null;
 	coverStatus: string | null;
@@ -514,10 +520,10 @@ async function fetchBookCoverDataUri(
 			console.warn('[cover] no cover_i found', { title, author });
 			return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
 		}
+
 		console.log('[cover] found cover_i', { title, author, coverId });
 		const imgRes = await fetchWithTimeout(
 			`https://covers.openlibrary.org/b/id/${coverId}-M.jpg`,
-			// `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`,
 			{},
 			COVER_TIMEOUT_MS,
 		);
@@ -529,14 +535,9 @@ async function fetchBookCoverDataUri(
 		}
 
 		const bytes = new Uint8Array(await imgRes.arrayBuffer());
-		let binary = '';
-		const chunkSize = 0x8000;
-		for (let i = 0; i < bytes.length; i += chunkSize) {
-			binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-		}
 		console.log('[cover] fetched cover', { title, author, coverId, bytes: bytes.length });
 		return {
-			coverDataUri: `data:image/jpeg;base64,${btoa(binary)}`,
+			coverDataUri: `data:image/jpeg;base64,${bytesToBase64(bytes)}`,
 			coverStatus: null,
 			fromCache: false,
 			blackCover: false,
@@ -579,7 +580,7 @@ function buildTestScreenSvg(data: ScreenPayload): string {
 	const barFillColor = data.blackCover ? '#ffffff' : '#000000';
 
 	const svgParts: string[] = [
-		`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="${RENDER_WIDTH}" height="${RENDER_HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
 		`<defs>`,
 		`<linearGradient id="bottomFade" x1="0" y1="0" x2="0" y2="1">`,
 		`<stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>`,
@@ -672,7 +673,7 @@ function buildDebugScreenSvg(params: {
 	let y = 32;
 
 	const svgParts: string[] = [
-		`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="${RENDER_WIDTH}" height="${RENDER_HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
 		`<rect width="${WIDTH}" height="${HEIGHT}" fill="#ffffff"/>`,
 		`<text x="${margin}" y="${y}" font-family="${titleFont}" font-size="18" font-weight="800" fill="#000000">SLEEP DEBUG (${escapeXml(params.method)} ${escapeXml(params.path)})</text>`,
 	];
@@ -750,12 +751,12 @@ function buildDebugScreenSvg(params: {
 	return svgParts.join('');
 }
 
-function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuffer {
-	if (width !== WIDTH || height !== HEIGHT || pixels.length !== width * height * 4) {
+function createBmpFromHalfRes(pixels: Uint8Array, width: number, height: number): ArrayBuffer {
+	if (width !== RENDER_WIDTH || height !== RENDER_HEIGHT || pixels.length !== width * height * 4) {
 		throw new Error(`Unexpected rendered image size: ${width}x${height}`);
 	}
 
-	const pixelDataSize = ROW_BYTES * height;
+	const pixelDataSize = ROW_BYTES * HEIGHT;
 	const buffer = new ArrayBuffer(62 + pixelDataSize);
 	const view = new DataView(buffer);
 	const output = new Uint8Array(buffer, 62);
@@ -765,8 +766,8 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 	view.setUint32(2, buffer.byteLength, true);
 	view.setUint32(10, 62, true);
 	view.setUint32(14, 40, true);
-	view.setInt32(18, width, true);
-	view.setInt32(22, height, true);
+	view.setInt32(18, WIDTH, true);
+	view.setInt32(22, HEIGHT, true);
 	view.setUint16(26, 1, true);
 	view.setUint16(28, 1, true);
 	view.setUint32(46, 2, true);
@@ -781,6 +782,33 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 	view.setUint8(61, 0);
 	output.fill(0xff);
 
+	// === DITHERING START (Floyd-Steinberg error diffusion) ===
+	// To use simple thresholding instead (lower CPU, no error diffusion):
+	// const THRESHOLD = 128;
+	// for (let y = 0; y < height; y++) {
+	// 	const rowOffset = y * width * 4;
+	// 	for (let x = 0; x < width; x++) {
+	// 		const p = rowOffset + x * 4;
+	// 		const alpha = pixels[p + 3] / 255;
+	// 		const red = pixels[p] * alpha + 255 * (1 - alpha);
+	// 		const green = pixels[p + 1] * alpha + 255 * (1 - alpha);
+	// 		const blue = pixels[p + 2] * alpha + 255 * (1 - alpha);
+	// 		const lum = 0.299 * red + 0.587 * green + 0.114 * blue;
+	// 		if (lum < THRESHOLD) {
+	// 			const x0 = x * 2;
+	// 			const y0 = y * 2;
+	// 			for (let dy = 0; dy < 2; dy++) {
+	// 				const outRow = (HEIGHT - 1 - (y0 + dy)) * ROW_BYTES;
+	// 				for (let dx = 0; dx < 2; dx++) {
+	// 					const px = x0 + dx;
+	// 					output[outRow + (px >> 3)] &= ~(0x80 >> (px & 7));
+	// 				}
+	// 			}
+	// 		}
+	// 	}
+	// }
+	// return buffer;
+
 	const lumBuffer = new Float32Array(width * height);
 	for (let i = 0; i < width * height; i++) {
 		const p = i * 4;
@@ -792,15 +820,23 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 	}
 
 	for (let y = 0; y < height; y++) {
-		const outputRow = (height - 1 - y) * ROW_BYTES;
 		for (let x = 0; x < width; x++) {
 			const idx = y * width + x;
 			const oldVal = lumBuffer[idx];
-			const newVal = oldVal < 128 ? 0 : 255;
+			const isBlack = oldVal < 128;
+			const newVal = isBlack ? 0 : 255;
 			const err = oldVal - newVal;
 
-			if (newVal === 0) {
-				output[outputRow + (x >> 3)] &= ~(0x80 >> (x & 7));
+			if (isBlack) {
+				const x0 = x * 2;
+				const y0 = y * 2;
+				for (let dy = 0; dy < 2; dy++) {
+					const outRow = (HEIGHT - 1 - (y0 + dy)) * ROW_BYTES;
+					for (let dx = 0; dx < 2; dx++) {
+						const px = x0 + dx;
+						output[outRow + (px >> 3)] &= ~(0x80 >> (px & 7));
+					}
+				}
 			}
 
 			if (x + 1 < width) lumBuffer[idx + 1] += err * (7 / 16);
@@ -811,6 +847,7 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 			}
 		}
 	}
+	// === DITHERING END ===
 
 	return buffer;
 }
@@ -819,21 +856,17 @@ async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 	await initializeWasm();
 	const renderer = new Resvg(svg, {
 		background: '#ffffff',
-		fitTo: { mode: 'original' },
+		fitTo: { mode: 'width', value: RENDER_WIDTH },
 		font: {
 			defaultFontFamily: 'Inter',
-			fontBuffers: [
-				new Uint8Array(fonts[normalFont]),
-				new Uint8Array(fonts[titleFont]),
-				new Uint8Array(fonts[authorFont]),
-			],
+			fontBuffers,
 			loadSystemFonts: false,
 			sansSerifFamily: 'Inter',
 		},
 	});
 	const image = renderer.render();
 	try {
-		return createBmp(image.pixels, image.width, image.height);
+		return createBmpFromHalfRes(image.pixels, image.width, image.height);
 	} finally {
 		image.free();
 		renderer.free();
