@@ -1,399 +1,422 @@
 import { Resvg, initWasm } from '@resvg/resvg-wasm';
 import resvgWasm from '@resvg/resvg-wasm/index_bg.wasm';
-import cloud from 'lucide-static/icons/cloud.svg';
-import cloudDrizzle from 'lucide-static/icons/cloud-drizzle.svg';
-import cloudFog from 'lucide-static/icons/cloud-fog.svg';
-import cloudLightning from 'lucide-static/icons/cloud-lightning.svg';
-import cloudMoon from 'lucide-static/icons/cloud-moon.svg';
-import cloudMoonRain from 'lucide-static/icons/cloud-moon-rain.svg';
-import cloudRain from 'lucide-static/icons/cloud-rain.svg';
-import cloudSnow from 'lucide-static/icons/cloud-snow.svg';
-import cloudSun from 'lucide-static/icons/cloud-sun.svg';
-import cloudSunRain from 'lucide-static/icons/cloud-sun-rain.svg';
+import barrioFont from './Barrio-Regular.ttf';
 import interFont from './InterVariable.ttf';
-import navigation from 'lucide-static/icons/navigation.svg';
-import moon from 'lucide-static/icons/moon.svg';
-import sun from 'lucide-static/icons/sun.svg';
-import sunrise from 'lucide-static/icons/sunrise.svg';
-import svgTemplate from './weather.svg';
-import sunset from 'lucide-static/icons/sunset.svg';
-import umbrella from 'lucide-static/icons/umbrella.svg';
+
+interface Env {
+	READER_STATE?: KVNamespace;
+}
+
+interface StoredReaderState {
+	book: string;
+	percent: string;
+	endPercent: string;
+	ts: string;
+	updatedAt: string;
+}
 
 const WIDTH = 480;
 const HEIGHT = 800;
 const ROW_BYTES = WIDTH / 8;
-const DEFAULT_LOCATION = { latitude: 52.52, longitude: 13.405, name: 'Berlin' };
-const HOURLY_FORECAST_COUNT = 4;
-const HOURLY_ICON_POSITIONS: Array<[number, number]> = [[385.5, 156], [492, 156], [598.5, 156], [704, 156]];
-const HOURLY_COLUMN_CENTERS = [409.5, 516, 622.5, 728];
-
-type RecordValue = Record<string, unknown>;
-
-interface WeatherData {
-	current: {
-		temperature: number;
-		weatherCode: number;
-		isDay: boolean;
-		time: string;
-	};
-	hourly: {
-		time: string[];
-		temperature: number[];
-		precipitationProbability: number[];
-		weatherCode: number[];
-		isDay: boolean[];
-	};
-	daily: {
-		time: string[];
-		weatherCode: number[];
-		maximumTemperature: number[];
-		minimumTemperature: number[];
-		sunrise: string[];
-		sunset: string[];
-	};
-}
+const STATE_KEY = 'latest_reader_state';
 
 let wasmReady: Promise<void> | undefined;
+let memoryStateFallback: StoredReaderState | null = null;
 
 function initializeWasm(): Promise<void> {
 	wasmReady ??= initWasm(resvgWasm);
 	return wasmReady;
 }
 
-function isRecord(value: unknown): value is RecordValue {
-	return typeof value === 'object' && value !== null;
-}
-
-function getRecord(value: unknown, name: string): RecordValue {
-	if (!isRecord(value)) throw new Error(`Open-Meteo response is missing ${name}`);
-	return value;
-}
-
-function getNumber(value: unknown, name: string): number {
-	if (typeof value !== 'number' || !Number.isFinite(value)) {
-		throw new Error(`Open-Meteo response has invalid ${name}`);
-	}
-	return value;
-}
-
-function getNumberArray(value: unknown, name: string): number[] {
-	if (!Array.isArray(value)) throw new Error(`Open-Meteo response is missing ${name}`);
-	return value.map((entry, index) => getNumber(entry, `${name}[${index}]`));
-}
-
-function getBoolean(value: unknown, name: string): boolean {
-	return getNumber(value, name) === 1;
-}
-
-function getBooleanArray(value: unknown, name: string): boolean[] {
-	return getNumberArray(value, name).map((entry) => entry === 1);
-}
-
-function getStringArray(value: unknown, name: string): string[] {
-	if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
-		throw new Error(`Open-Meteo response has invalid ${name}`);
-	}
-	return value;
-}
-
-function parseWeatherResponse(value: unknown): WeatherData {
-	const response = getRecord(value, 'root');
-	const current = getRecord(response.current, 'current');
-	const hourly = getRecord(response.hourly, 'hourly');
-	const daily = getRecord(response.daily, 'daily');
-
-	return {
-		current: {
-			temperature: getNumber(current.temperature_2m, 'current.temperature_2m'),
-			weatherCode: getNumber(current.weather_code, 'current.weather_code'),
-			isDay: getBoolean(current.is_day, 'current.is_day'),
-			time: typeof current.time === 'string' ? current.time : '',
-		},
-		hourly: {
-			time: getStringArray(hourly.time, 'hourly.time'),
-			temperature: getNumberArray(hourly.temperature_2m, 'hourly.temperature_2m'),
-			precipitationProbability: getNumberArray(hourly.precipitation_probability, 'hourly.precipitation_probability'),
-			weatherCode: getNumberArray(hourly.weather_code, 'hourly.weather_code'),
-			isDay: getBooleanArray(hourly.is_day, 'hourly.is_day'),
-		},
-		daily: {
-			time: getStringArray(daily.time, 'daily.time'),
-			weatherCode: getNumberArray(daily.weather_code, 'daily.weather_code'),
-			maximumTemperature: getNumberArray(daily.temperature_2m_max, 'daily.temperature_2m_max'),
-			minimumTemperature: getNumberArray(daily.temperature_2m_min, 'daily.temperature_2m_min'),
-			sunrise: getStringArray(daily.sunrise, 'daily.sunrise'),
-			sunset: getStringArray(daily.sunset, 'daily.sunset'),
-		},
-	};
-}
-
-type TemperatureUnit = 'celsius' | 'fahrenheit';
-
-async function fetchWeather(latitude: number, longitude: number, temperatureUnit: TemperatureUnit): Promise<WeatherData> {
-	const weatherUrl = new URL('https://api.open-meteo.com/v1/forecast');
-	weatherUrl.searchParams.set('latitude', String(latitude));
-	weatherUrl.searchParams.set('longitude', String(longitude));
-	weatherUrl.searchParams.set('current', 'temperature_2m,weather_code,is_day');
-	weatherUrl.searchParams.set('hourly', 'temperature_2m,precipitation_probability,weather_code,is_day');
-	weatherUrl.searchParams.set('daily', 'weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset');
-	weatherUrl.searchParams.set('timezone', 'auto');
-	weatherUrl.searchParams.set('forecast_days', '4');
-	weatherUrl.searchParams.set('temperature_unit', temperatureUnit);
-	const response = await fetch(weatherUrl, {
-		headers: { Accept: 'application/json' },
-	});
-	if (!response.ok) throw new Error(`Open-Meteo returned HTTP ${response.status}`);
-	return parseWeatherResponse(await response.json());
-}
-
-function formatTemperature(value: number): string {
-	return `${Math.round(value)}°`;
-}
-
-type TimeFormat = 'auto' | '12h' | '24h';
-
-function formatHour(value: string, timeFormat: TimeFormat, countryCode: string, compact12Hour = false): string {
-	const match = /T(\d{2}):(\d{2})/.exec(value);
-	if (!match) return value.slice(11, 16);
-	const hour = Number(match[1]);
-	const minute = Number(match[2]);
-	if (hour > 23 || minute > 59) return value.slice(11, 16);
-	const requestedLocale = `en-${countryCode}`;
-	const locale = Intl.DateTimeFormat.supportedLocalesOf([requestedLocale]).length ? requestedLocale : 'en-GB';
-	const options: Intl.DateTimeFormatOptions = {
-		hour: 'numeric',
-		minute: '2-digit',
-		timeZone: 'UTC',
-	};
-	if (timeFormat === '12h') options.hour12 = true;
-	if (timeFormat === '24h') options.hour12 = false;
-	const date = new Date(Date.UTC(2020, 0, 1, hour, minute));
-	const formatter = new Intl.DateTimeFormat(locale, options);
-	const uses12HourClock = timeFormat === '12h' || (timeFormat === 'auto' && formatter.resolvedOptions().hourCycle?.startsWith('h1'));
-	if (!compact12Hour || !uses12HourClock) return formatter.format(date);
-
-	const compactTime = new Intl.DateTimeFormat(locale, {
-		hour: 'numeric',
-		hour12: true,
-		timeZone: 'UTC',
-	}).format(date);
-	return compactTime.replace(/\s+([ap]m)$/i, (_match, period: string) => ` ${period.toLowerCase()}`);
-}
-
-function formatDate(value: string): string {
-	return new Intl.DateTimeFormat('en-US', {
-		day: 'numeric',
-		month: 'long',
-		timeZone: 'UTC',
-		weekday: 'long',
-	}).format(new Date(`${value}T12:00:00Z`));
-}
-
-function formatWeekday(value: string): string {
-	return new Intl.DateTimeFormat('en-US', {
-		timeZone: 'UTC',
-		weekday: 'short',
-	}).format(new Date(`${value}T12:00:00Z`));
-}
-
-function findCurrentHourIndex(currentTime: string, hourlyTimes: string[]): number {
-	const currentHour = `${currentTime.slice(0, 13)}:00`;
-	const exactIndex = hourlyTimes.indexOf(currentHour);
-	return exactIndex >= 0 ? exactIndex : 0;
+function cleanTemplateValue(value: string | undefined | null): string {
+	if (typeof value !== 'string') return '';
+	const trimmed = value.trim();
+	if (!trimmed) return '';
+	// CrossPoint leaves unrecognized/unexpanded placeholders as literal "{...}"
+	if (/^\{[a-zA-Z0-9_.-]+\}$/.test(trimmed)) return '';
+	return trimmed;
 }
 
 function escapeXml(value: string): string {
-	return value.replace(/[&<>'"]/g, (character) => {
-		const entities: Record<string, string> = {
+	return value.replace(/[&<>'"]/g, (ch) => {
+		const map: Record<string, string> = {
 			'&': '&amp;',
 			'<': '&lt;',
 			'>': '&gt;',
 			"'": '&apos;',
 			'"': '&quot;',
 		};
-		return entities[character];
+		return map[ch];
 	});
 }
 
-function replaceTextNode(node: string, value: string): string {
-	let valueIndex = 0;
-	return node.replace(/(<tspan\b[^>]*>)([\s\S]*?)(<\/tspan>)/g, (_match, opening: string, _value: string, closing: string) => {
-		return `${opening}${escapeXml(valueIndex++ === 0 ? value : '')}${closing}`;
-	});
+function getOrdinalSuffix(day: number): string {
+	if (day >= 11 && day <= 13) return 'th';
+	switch (day % 10) {
+		case 1:
+			return 'st';
+		case 2:
+			return 'nd';
+		case 3:
+			return 'rd';
+		default:
+			return 'th';
+	}
 }
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function formatPrettyDateTime(date: Date, timeZone: string): { dateStr: string; timeStr: string } {
+	let tz = timeZone;
+	try {
+		new Intl.DateTimeFormat('en-US', { timeZone: tz });
+	} catch {
+		tz = 'UTC';
+	}
+
+	const parts = new Intl.DateTimeFormat('en-US', {
+		timeZone: tz,
+		weekday: 'long',
+		month: 'long',
+		day: 'numeric',
+		year: 'numeric',
+	}).formatToParts(date);
+
+	const weekday = parts.find((p) => p.type === 'weekday')?.value ?? '';
+	const month = parts.find((p) => p.type === 'month')?.value ?? '';
+	const dayNum = Number(parts.find((p) => p.type === 'day')?.value ?? '1');
+	const year = parts.find((p) => p.type === 'year')?.value ?? '';
+
+	const timeStr = new Intl.DateTimeFormat('en-US', {
+		timeZone: tz,
+		hour: 'numeric',
+		minute: '2-digit',
+		hour12: true,
+	}).format(date);
+
+	return {
+		dateStr: `${weekday}, ${month} ${dayNum}${getOrdinalSuffix(dayNum)}, ${year}`,
+		timeStr: `Updated ${timeStr}`,
+	};
 }
 
-function replaceTextById(svg: string, id: string, value: string, alignX?: number, anchor = 'middle'): string {
-	const openingTagPattern = new RegExp(`<text\\b[^>]*\\bid="${escapeRegExp(id)}"[^>]*>`);
-	const openingTag = openingTagPattern.exec(svg);
-	if (!openingTag || openingTag.index === undefined) {
-		throw new Error(`weather.svg is missing text element #${id}`);
-	}
-	const contentStart = openingTag.index + openingTag[0].length;
-	const contentEnd = svg.indexOf('</text>', contentStart);
-	if (contentEnd < 0) throw new Error(`weather.svg text element #${id} is not closed`);
+const NOISE_FOLDERS = new Set([
+	'books',
+	'book',
+	'ebooks',
+	'ebook',
+	'library',
+	'calibre',
+	'somejunk',
+	'blabla',
+	'deepdirectory',
+]);
 
-	let element = svg.slice(openingTag.index, contentEnd + '</text>'.length);
-	if (alignX !== undefined) {
-		element = element
-			.replace('<text ', `<text text-anchor="${anchor}" `)
-			.replace(/(<tspan\b[^>]*\bx=")[^"]*(")/, `$1${alignX}$2`);
+function normalizeAuthorName(rawAuthor: string): string {
+	const cleaned = rawAuthor.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+	const commaMatch = /^([^,]+),\s*([^,]+)$/.exec(cleaned);
+	if (commaMatch && !/\b(and|et al\.?)\b|&/i.test(cleaned)) {
+		return `${commaMatch[2].trim()} ${commaMatch[1].trim()}`;
 	}
-	element = replaceTextNode(element, value);
-	return `${svg.slice(0, openingTag.index)}${element}${svg.slice(contentEnd + '</text>'.length)}`;
+	return cleaned;
 }
 
-function replaceGroupContentsById(svg: string, id: string, contents: string): string {
-	const openingTagPattern = new RegExp(`<g\\b[^>]*\\bid="${escapeRegExp(id)}"[^>]*>`);
-	const openingTag = openingTagPattern.exec(svg);
-	if (!openingTag || openingTag.index === undefined) {
-		throw new Error(`weather.svg is missing icon group #${id}`);
+function cleanTitleString(rawTitle: string): string {
+	return rawTitle
+		.replace(/^\s*[\[(]\d{4}[\])]\s*[-–—:]?\s*/g, '')
+		.replace(/^\s*\d{4}\s*[-–—]\s*/g, '')
+		.replace(/_/g, ' ')
+		.replace(/\s+/g, ' ')
+		.trim();
+}
+
+function looksLikeSeriesFolder(segment: string): boolean {
+	const trimmed = segment.trim();
+	return /^(\d+\s*[.):-]\s*|(?:book|vol\.?|volume)\s*\d+\b)/i.test(trimmed);
+}
+
+type BookFormatRule = (segments: string[], fileStem: string) => { title: string; author: string } | null;
+
+const BOOK_FORMAT_RULES: BookFormatRule[] = [
+	(_segments, fileStem) => {
+		const dashMatch = /^(.+?)\s+-\s+(.+)$/.exec(fileStem);
+		if (!dashMatch) return null;
+		const author = normalizeAuthorName(dashMatch[1]);
+		const title = cleanTitleString(dashMatch[2]);
+		if (!author || !title) return null;
+		return { title, author };
+	},
+	(segments, fileStem) => {
+		const dirSegments = segments.slice(0, -1).filter((s) => s.trim().length > 0);
+		if (dirSegments.length === 0) return null;
+
+		const title = cleanTitleString(fileStem);
+		if (!title) return null;
+
+		for (let i = dirSegments.length - 1; i >= 0; i--) {
+			const candidate = dirSegments[i].trim();
+			if (NOISE_FOLDERS.has(candidate.toLowerCase())) continue;
+			if (looksLikeSeriesFolder(candidate)) continue;
+			return {
+				title,
+				author: normalizeAuthorName(candidate),
+			};
+		}
+
+		return null;
+	},
+];
+
+function parseBookPath(rawBook: string): { title: string; author: string } {
+	const cleanedBook = cleanTemplateValue(rawBook);
+	if (!cleanedBook) {
+		return { title: 'No Book Open', author: '' };
 	}
 
-	const groupTokens = /<g\b[^>]*>|<\/g>/g;
-	groupTokens.lastIndex = openingTag.index + openingTag[0].length;
-	let depth = 1;
-	let token: RegExpExecArray | null;
-	while ((token = groupTokens.exec(svg))) {
-		if (token[0].startsWith('</')) depth--;
-		else if (!token[0].endsWith('/>')) depth++;
-		if (depth === 0) {
-			const closingTagStart = groupTokens.lastIndex - token[0].length;
-			return `${svg.slice(0, openingTag.index + openingTag[0].length)}${contents}${svg.slice(closingTagStart)}`;
+	const normalizedPath = cleanedBook.replace(/\\/g, '/').trim();
+	const segments = normalizedPath.split('/').filter(Boolean);
+	const rawFileName = segments[segments.length - 1] ?? normalizedPath;
+	const fileStem = rawFileName.replace(/\.(epub|txt|pdf|mobi|azw3|fb2|cbz|cbr)$/i, '').trim();
+
+	for (const rule of BOOK_FORMAT_RULES) {
+		const matched = rule(segments, fileStem);
+		if (matched) return matched;
+	}
+
+	return {
+		title: cleanTitleString(fileStem) || 'Untitled',
+		author: 'Unknown Author',
+	};
+}
+
+function wrapText(text: string, maxCharsPerLine: number, maxLines: number): string[] {
+	const words = text.split(/\s+/).filter(Boolean);
+	const lines: string[] = [];
+	let current = '';
+
+	for (const word of words) {
+		const candidate = current ? `${current} ${word}` : word;
+		if (candidate.length <= maxCharsPerLine) {
+			current = candidate;
+		} else {
+			if (current) lines.push(current);
+			current = word.length > maxCharsPerLine ? `${word.slice(0, maxCharsPerLine - 1)}…` : word;
+			if (lines.length === maxLines) break;
 		}
 	}
-	throw new Error(`weather.svg icon group #${id} is not closed`);
-}
-
-function selectWeatherIcon(weatherCode: number, isDay: boolean): string {
-	if (weatherCode === 0) return isDay ? sun : moon;
-	if (weatherCode === 1 || weatherCode === 2) return isDay ? cloudSun : cloudMoon;
-	if (weatherCode === 3) return cloud;
-	if (weatherCode === 45 || weatherCode === 48) return cloudFog;
-	if (weatherCode >= 51 && weatherCode <= 57) return cloudDrizzle;
-	if (weatherCode >= 61 && weatherCode <= 67) return cloudRain;
-	if (weatherCode >= 71 && weatherCode <= 77) return cloudSnow;
-	if (weatherCode >= 80 && weatherCode <= 82) {
-		return isDay ? cloudSunRain : cloudMoonRain;
+	if (current && lines.length < maxLines) {
+		lines.push(current);
 	}
-	if (weatherCode >= 85 && weatherCode <= 86) return cloudSnow;
-	if (weatherCode >= 95 && weatherCode <= 99) return cloudLightning;
-	return cloud;
+	return lines;
 }
 
-function placeWeatherIcon(icon: string, x: number, y: number, size: number): string {
-	const cleanIcon = icon.replace(/<!--[\s\S]*?-->/g, '');
-	const openingTagEnd = cleanIcon.indexOf('>');
-	const closingTagStart = cleanIcon.lastIndexOf('</svg>');
-	if (openingTagEnd < 0 || closingTagStart < openingTagEnd) {
-		throw new Error('Weather icon SVG is malformed');
+function getProgressCaption(percent: number): string {
+	if (percent >= 98) return 'Finished';
+	if (percent >= 75) return 'Nearly there';
+	if (percent >= 50) return 'Past halfway';
+	if (percent >= 15) return 'In progress';
+	return 'Just started';
+}
+
+async function fetchBookCoverDataUri(title: string, author: string): Promise<string | null> {
+	if (!title || title === 'No Book Open') return null;
+
+	const searchUrl = new URL('https://openlibrary.org/search.json');
+	searchUrl.searchParams.set('title', title);
+	if (author && author !== 'Unknown Author') {
+		searchUrl.searchParams.set('author', author);
 	}
-	const iconContents = cleanIcon
-		.slice(openingTagEnd + 1, closingTagStart)
-		.replace(/\n/g, '');
-	return `<g transform="translate(${x} ${y}) scale(${size / 24})" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${iconContents}</g>`;
-}
+	searchUrl.searchParams.set('limit', '1');
 
-function insertWeatherIcons(
-	svg: string,
-	weather: WeatherData,
-	hourly: Array<{ weatherCode: number; isDay: boolean }>,
-	daily: Array<{ weatherCode: number; isDay: boolean }>,
-): string {
-	const dailyPositions = [[620, 334], [620, 374], [620, 414]];
-	if (hourly.length !== HOURLY_ICON_POSITIONS.length || daily.length !== dailyPositions.length) {
-		throw new Error('weather icon positions do not match the data template');
-	}
-
-	const icons: Array<[string, string]> = [
-		['icon-location', placeWeatherIcon(navigation, 736, 40, 24)],
-		['icon-hour-now', placeWeatherIcon(selectWeatherIcon(weather.current.weatherCode, weather.current.isDay), 40, 156, 48)],
-		...hourly.map((forecast, index) => [
-			`icon-hour-${index + 1}`,
-			placeWeatherIcon(selectWeatherIcon(forecast.weatherCode, forecast.isDay), HOURLY_ICON_POSITIONS[index][0], HOURLY_ICON_POSITIONS[index][1], 48),
-		] as [string, string]),
-		['icon-umbrella', placeWeatherIcon(umbrella, 83, 322, 24)],
-		['icon-sunrise', placeWeatherIcon(sunrise, 225, 322, 24)],
-		['icon-sunset', placeWeatherIcon(sunset, 367, 322, 24)],
-		...daily.map((forecast, index) => [
-			`icon-forecast-${index + 1}`,
-			placeWeatherIcon(selectWeatherIcon(forecast.weatherCode, forecast.isDay), dailyPositions[index][0], dailyPositions[index][1], 24),
-		] as [string, string]),
-	];
-
-	return icons.reduce((result, [id, icon]) => replaceGroupContentsById(result, id, icon), svg);
-}
-
-function rotateLandscapeSvgToPortrait(svg: string): string {
-	const openingTag = svg.match(/^<svg\b[^>]*>/)?.[0];
-	if (!openingTag || !/\bwidth="800"/.test(openingTag) || !/\bheight="480"/.test(openingTag) || !/\bviewBox="0 0 800 480"/.test(openingTag)) {
-		throw new Error('weather.svg must use an 800×480 landscape canvas');
-	}
-
-	const contentStart = openingTag.length;
-	const contentEnd = svg.lastIndexOf('</svg>');
-	if (contentEnd < contentStart) throw new Error('weather.svg is missing its closing tag');
-
-	let content = svg.slice(contentStart, contentEnd);
-	const defs = content.match(/<defs\b[\s\S]*?<\/defs>/)?.[0] ?? '';
-	if (defs) content = content.replace(defs, '');
-	const portraitTag = openingTag
-		.replace('width="800"', 'width="480"')
-		.replace('height="480"', 'height="800"')
-		.replace('viewBox="0 0 800 480"', 'viewBox="0 0 480 800"');
-
-	return `${portraitTag}${defs}<g transform="matrix(0 1 -1 0 480 0)">${content}</g></svg>`;
-}
-
-function renderSvg(weather: WeatherData, locationName: string, timeFormat: TimeFormat, countryCode: string): string {
-	const currentHourIndex = findCurrentHourIndex(weather.current.time, weather.hourly.time);
-	const hourly = Array.from({ length: HOURLY_FORECAST_COUNT }, (_, index) => {
-		const hourIndex = Math.min(currentHourIndex + index + 1, weather.hourly.time.length - 1);
-		return {
-			time: formatHour(weather.hourly.time[hourIndex], timeFormat, countryCode, true),
-			temperature: formatTemperature(weather.hourly.temperature[hourIndex]),
-			weatherCode: weather.hourly.weatherCode[hourIndex],
-			isDay: weather.hourly.isDay[hourIndex],
-		};
+	const searchRes = await fetch(searchUrl, {
+		headers: { Accept: 'application/json' },
 	});
-	const daily = [1, 2, 3].map((dayIndex) => ({
-		day: formatWeekday(weather.daily.time[dayIndex]),
-		maximum: Math.round(weather.daily.maximumTemperature[dayIndex]).toString(),
-		minimum: Math.round(weather.daily.minimumTemperature[dayIndex]).toString(),
-		weatherCode: weather.daily.weatherCode[dayIndex],
-		isDay: true,
-	}));
+	if (!searchRes.ok) return null;
 
-	const textReplacements: Array<[string, string, number?, string?]> = [
-		['text-date', formatDate(weather.daily.time[0])],
-		['text-city', locationName, 730, 'end'],
-		['hour-now', formatHour(weather.current.time, timeFormat, countryCode)],
-		['text-hour-now', formatTemperature(weather.current.temperature)],
-		['text-high-low', `H: ${formatTemperature(weather.daily.maximumTemperature[0])} L: ${formatTemperature(weather.daily.minimumTemperature[0])}`],
-		['chance-of-rain', `${Math.round(weather.hourly.precipitationProbability[currentHourIndex])}%`, 95],
-		['chance-of-rain-title', 'RAIN', 95],
-		['sunrise-time', formatHour(weather.daily.sunrise[0], timeFormat, countryCode), 237],
-		['sunrise-title', 'SUNRISE', 237],
-		['sunset-time', formatHour(weather.daily.sunset[0], timeFormat, countryCode), 379],
-		['sunset-title', 'SUNSET', 379],
+	const searchData = (await searchRes.json()) as {
+		docs?: Array<{ cover_i?: number }>;
+	};
+	const coverId = searchData.docs?.[0]?.cover_i;
+	if (!coverId) return null;
+
+	const imgRes = await fetch(`https://covers.openlibrary.org/b/id/${coverId}-L.jpg`);
+	if (!imgRes.ok) return null;
+
+	const bytes = new Uint8Array(await imgRes.arrayBuffer());
+	let binary = '';
+	const chunkSize = 0x8000;
+	for (let i = 0; i < bytes.length; i += chunkSize) {
+		binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+	}
+	return `data:image/jpeg;base64,${btoa(binary)}`;
+}
+
+interface ScreenPayload {
+	dateStr: string;
+	timeStr: string;
+	bookTitle: string;
+	bookAuthor: string;
+	percent: number | null;
+	coverDataUri: string | null;
+}
+
+function buildTestScreenSvg(data: ScreenPayload): string {
+	const margin = 32;
+	const innerWidth = WIDTH - margin * 2;
+
+	// Fixed vertical anchors near the lower portion of the screen
+	const authorY = 650;
+	// const authorY = 598;
+	const progressLabelY = 700;
+	const progressBarY = progressLabelY + 12; // 648
+	const progressBarHeight = 12;
+	const footerLineY = 738;
+	const footerTextY = 766;
+
+	const svgParts: string[] = [
+		`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
+		`<defs>`,
+		`<linearGradient id="bottomFade" x1="0" y1="0" x2="0" y2="1">`,
+		`<stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>`,
+		`<stop offset="68%" stop-color="#ffffff" stop-opacity="0"/>`,
+		`<stop offset="78%" stop-color="#ffffff" stop-opacity="0.55"/>`,
+		`<stop offset="88%" stop-color="#ffffff" stop-opacity="0.92"/>`,
+		`<stop offset="96%" stop-color="#ffffff" stop-opacity="1"/>`,
+		`</linearGradient>`,
+		`</defs>`,
+		`<rect width="${WIDTH}" height="${HEIGHT}" fill="#ffffff"/>`,
 	];
-	for (let index = 0; index < hourly.length; index++) {
-		textReplacements.push([`hour-${index + 1}`, hourly[index].time, HOURLY_COLUMN_CENTERS[index]]);
-		textReplacements.push([`temperature-hour-${index + 1}`, hourly[index].temperature, HOURLY_COLUMN_CENTERS[index]]);
-	}
-	for (let index = 0; index < daily.length; index++) {
-		textReplacements.push([`day-forecast-${index + 1}`, daily[index].day]);
-		textReplacements.push([`high-low-forecast-${index + 1}`, `${daily[index].maximum}° / ${daily[index].minimum}°`]);
+
+	if (data.coverDataUri) {
+		svgParts.push(
+			`<image href="${data.coverDataUri}" x="0" y="0" width="${WIDTH}" height="${HEIGHT}" preserveAspectRatio="xMidYMid slice"/>`,
+			`<rect x="0" y="0" width="${WIDTH}" height="${HEIGHT}" fill="url(#bottomFade)"/>`,
+		);
 	}
 
-	const renderedSvg = textReplacements.reduce(
-		(svg, [id, value, alignX, anchor]) => replaceTextById(svg, id, value, alignX, anchor),
-		svgTemplate,
+	const titleLines = wrapText(data.bookTitle, 13, 3);
+	const titleFontSize = titleLines.some((l) => l.length > 10) ? 58 : 70;
+	const titleLineHeight = titleFontSize + 6;
+	const bottomTitleY = data.bookAuthor ? authorY - 34 : progressLabelY - 22;
+	const firstTitleY = bottomTitleY - (titleLines.length - 1) * titleLineHeight;
+
+	titleLines.forEach((line, index) => {
+		const lineY = firstTitleY + index * titleLineHeight;
+		svgParts.push(
+			`<text x="${margin}" y="${lineY}" font-family="Barrio" font-size="${titleFontSize}" font-weight="400" fill="#000000">${escapeXml(line)}</text>`,
+		);
+	});
+
+	if (data.bookAuthor) {
+		const authorText = wrapText(data.bookAuthor, 38, 1)[0] ?? data.bookAuthor;
+		svgParts.push(
+			`<text x="${margin}" y="${authorY}" font-family="Inter" font-size="20" font-weight="600" fill="#000000">${escapeXml(authorText)}</text>`,
+		);
+	}
+
+	if (data.percent !== null && Number.isFinite(data.percent)) {
+		const clamped = Math.max(0, Math.min(100, data.percent));
+		const rounded = Math.round(clamped);
+		const caption = getProgressCaption(rounded);
+		const fillWidth = Math.round((innerWidth * clamped) / 100);
+
+		svgParts.push(
+			`<text x="${margin}" y="${progressLabelY}" font-family="Inter" font-size="15" font-weight="700" fill="#000000">${rounded}%</text>`,
+			`<text x="${WIDTH - margin}" y="${progressLabelY}" text-anchor="end" font-family="Inter" font-size="14" font-weight="500" fill="#000000">${escapeXml(caption)}</text>`,
+			`<rect x="${margin}" y="${progressBarY}" width="${innerWidth}" height="${progressBarHeight}" fill="#d4d4d4"/>`,
+		);
+		if (fillWidth > 0) {
+			svgParts.push(
+				`<rect x="${margin}" y="${progressBarY}" width="${fillWidth}" height="${progressBarHeight}" fill="#000000"/>`,
+			);
+		}
+	}
+
+	svgParts.push(
+		`<line x1="${margin}" y1="${footerLineY}" x2="${WIDTH - margin}" y2="${footerLineY}" stroke="#000000" stroke-width="1.5"/>`,
+		`<text x="${margin}" y="${footerTextY}" font-family="Inter" font-size="14" font-weight="700" fill="#000000">${escapeXml(data.dateStr)}</text>`,
+		`<text x="${WIDTH - margin}" y="${footerTextY}" text-anchor="end" font-family="Inter" font-size="13" font-weight="500" fill="#000000">${escapeXml(data.timeStr)}</text>`,
 	);
-	return rotateLandscapeSvgToPortrait(insertWeatherIcons(renderedSvg, weather, hourly, daily));
+
+	svgParts.push(`</svg>`);
+	return svgParts.join('');
+}
+
+function buildDebugScreenSvg(params: {
+	method: string;
+	path: string;
+	timeStr: string;
+	queryEntries: Array<[string, string]>;
+	bodyEntries: Array<[string, string]>;
+	rawBody: string;
+	headerEntries: Array<[string, string]>;
+}): string {
+	const margin = 20;
+	let y = 32;
+
+	const svgParts: string[] = [
+		`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
+		`<rect width="${WIDTH}" height="${HEIGHT}" fill="#ffffff"/>`,
+		`<text x="${margin}" y="${y}" font-family="Inter" font-size="18" font-weight="800" fill="#000000">SLEEP DEBUG (${escapeXml(params.method)} ${escapeXml(params.path)})</text>`,
+	];
+	y += 20;
+	svgParts.push(
+		`<text x="${margin}" y="${y}" font-family="Inter" font-size="11" font-weight="600" fill="#000000">${escapeXml(params.timeStr)}</text>`,
+	);
+	y += 12;
+	svgParts.push(
+		`<line x1="${margin}" y1="${y}" x2="${WIDTH - margin}" y2="${y}" stroke="#000000" stroke-width="1.5"/>`,
+	);
+	y += 18;
+
+	const appendLines = (lines: string[], fontSize: number, lineHeight: number) => {
+		for (const line of lines) {
+			if (y > HEIGHT - 14) return false;
+			svgParts.push(
+				`<text x="${margin}" y="${y}" font-family="Inter" font-size="${fontSize}" font-weight="500" fill="#000000">${escapeXml(line)}</text>`,
+			);
+			y += lineHeight;
+		}
+		return true;
+	};
+
+	const renderSection = (title: string, rows: string[]) => {
+		if (y > HEIGHT - 24) return;
+		svgParts.push(
+			`<text x="${margin}" y="${y}" font-family="Inter" font-size="12" font-weight="800" fill="#000000" letter-spacing="0.8">${escapeXml(title)}</text>`,
+		);
+		y += 15;
+
+		if (rows.length === 0) {
+			appendLines(['(empty)'], 11, 14);
+			y += 8;
+			return;
+		}
+
+		for (const row of rows) {
+			const wrapped = wrapText(row, 62, 3);
+			if (!appendLines(wrapped, 11, 14)) break;
+		}
+		y += 8;
+	};
+
+	const bodyRows =
+		params.bodyEntries.length > 0
+			? params.bodyEntries.map(([k, v]) => `${k}: ${v}`)
+			: params.rawBody.trim()
+				? [`raw: ${params.rawBody.trim()}`]
+				: [];
+
+	renderSection('BODY CONTENT', bodyRows);
+	renderSection(
+		'QUERY PARAMS',
+		params.queryEntries.map(([k, v]) => `${k}: ${v}`),
+	);
+	renderSection(
+		'REQUEST HEADERS',
+		params.headerEntries.map(([k, v]) => `${k}: ${v}`),
+	);
+
+	svgParts.push(`</svg>`);
+	return svgParts.join('');
 }
 
 function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuffer {
@@ -406,8 +429,8 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 	const view = new DataView(buffer);
 	const output = new Uint8Array(buffer, 62);
 
-	view.setUint8(0, 0x42);
-	view.setUint8(1, 0x4d);
+	view.setUint8(0, 0x42); // 'B'
+	view.setUint8(1, 0x4d); // 'M'
 	view.setUint32(2, buffer.byteLength, true);
 	view.setUint32(10, 62, true);
 	view.setUint32(14, 40, true);
@@ -427,30 +450,48 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 	view.setUint8(61, 0);
 	output.fill(0xff);
 
+	const lumBuffer = new Float32Array(width * height);
+	for (let i = 0; i < width * height; i++) {
+		const p = i * 4;
+		const alpha = pixels[p + 3] / 255;
+		const red = pixels[p] * alpha + 255 * (1 - alpha);
+		const green = pixels[p + 1] * alpha + 255 * (1 - alpha);
+		const blue = pixels[p + 2] * alpha + 255 * (1 - alpha);
+		lumBuffer[i] = 0.299 * red + 0.587 * green + 0.114 * blue;
+	}
+
 	for (let y = 0; y < height; y++) {
 		const outputRow = (height - 1 - y) * ROW_BYTES;
 		for (let x = 0; x < width; x++) {
-			const pixelIndex = (y * width + x) * 4;
-			const alpha = pixels[pixelIndex + 3] / 255;
-			const red = pixels[pixelIndex] * alpha + 255 * (1 - alpha);
-			const green = pixels[pixelIndex + 1] * alpha + 255 * (1 - alpha);
-			const blue = pixels[pixelIndex + 2] * alpha + 255 * (1 - alpha);
-			const luminance = 0.299 * red + 0.587 * green + 0.114 * blue;
-			if (luminance < 200) output[outputRow + (x >> 3)] &= ~(0x80 >> (x & 7));
+			const idx = y * width + x;
+			const oldVal = lumBuffer[idx];
+			const newVal = oldVal < 128 ? 0 : 255;
+			const err = oldVal - newVal;
+
+			if (newVal === 0) {
+				output[outputRow + (x >> 3)] &= ~(0x80 >> (x & 7));
+			}
+
+			if (x + 1 < width) lumBuffer[idx + 1] += err * (7 / 16);
+			if (y + 1 < height) {
+				if (x > 0) lumBuffer[idx + width - 1] += err * (3 / 16);
+				lumBuffer[idx + width] += err * (5 / 16);
+				if (x + 1 < width) lumBuffer[idx + width + 1] += err * (1 / 16);
+			}
 		}
 	}
 
 	return buffer;
 }
 
-async function createWeatherBmp(weather: WeatherData, locationName: string, timeFormat: TimeFormat, countryCode: string): Promise<ArrayBuffer> {
+async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 	await initializeWasm();
-	const renderer = new Resvg(renderSvg(weather, locationName, timeFormat, countryCode), {
+	const renderer = new Resvg(svg, {
 		background: '#ffffff',
 		fitTo: { mode: 'original' },
 		font: {
 			defaultFontFamily: 'Inter',
-			fontBuffers: [new Uint8Array(interFont)],
+			fontBuffers: [new Uint8Array(interFont), new Uint8Array(barrioFont)],
 			loadSystemFonts: false,
 			sansSerifFamily: 'Inter',
 		},
@@ -464,69 +505,210 @@ async function createWeatherBmp(weather: WeatherData, locationName: string, time
 	}
 }
 
+function formatNotFoundText(
+	queryEntries: Array<[string, string]>,
+	bodyEntries: Array<[string, string]>,
+	headerEntries: Array<[string, string]>,
+): string {
+	const formatSection = (title: string, entries: Array<[string, string]>): string => {
+		if (entries.length === 0) return `${title}\n(none)`;
+		return `${title}\n${entries.map(([k, v]) => `${k}: ${v}`).join('\n')}`;
+	};
+
+	return [
+		'Not found. Try /testscreen.bmp or /debug.bmp',
+		'',
+		formatSection('URL PARAMETERS', queryEntries),
+		'',
+		formatSection('REQUEST BODY', bodyEntries),
+		'',
+		formatSection('REQUEST HEADERS', headerEntries),
+	].join('\n');
+}
+
+async function loadStoredReaderState(env: Env): Promise<StoredReaderState | null> {
+	if (env.READER_STATE) {
+		const raw = await env.READER_STATE.get(STATE_KEY);
+		if (raw) {
+			try {
+				return JSON.parse(raw) as StoredReaderState;
+			} catch {
+				return null;
+			}
+		}
+	}
+	return memoryStateFallback;
+}
+
+async function saveStoredReaderState(env: Env, next: StoredReaderState): Promise<void> {
+	memoryStateFallback = next;
+	if (env.READER_STATE) {
+		await env.READER_STATE.put(STATE_KEY, JSON.stringify(next));
+	}
+}
+
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
 		const url = new URL(request.url);
-		if (request.method !== 'GET') {
-			return new Response('Method not allowed', {
-				status: 405,
-				headers: { Allow: 'GET', 'Cache-Control': 'no-store' },
+
+		const queryEntries = Array.from(url.searchParams.entries());
+		const bodyEntries: Array<[string, string]> = [];
+		const bodyMap: Record<string, string> = {};
+		let rawBody = '';
+
+		if (request.method !== 'GET' && request.method !== 'HEAD') {
+			rawBody = await request.text();
+		}
+
+		if (rawBody.trim()) {
+			try {
+				const parsed = JSON.parse(rawBody);
+				if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+					for (const [k, v] of Object.entries(parsed)) {
+						const strVal = typeof v === 'object' ? JSON.stringify(v) : String(v);
+						bodyEntries.push([k, strVal]);
+						bodyMap[k] = strVal;
+					}
+				} else {
+					bodyEntries.push(['raw', JSON.stringify(parsed)]);
+				}
+			} catch {
+				bodyEntries.push(['raw', rawBody.trim()]);
+			}
+		}
+
+		const headerEntries = Array.from(request.headers.entries());
+		const cfTimezone = (request.cf as { timezone?: string } | undefined)?.timezone;
+		const tz = cleanTemplateValue(url.searchParams.get('tz')) || cfTimezone || 'UTC';
+		const { dateStr, timeStr } = formatPrettyDateTime(new Date(), tz);
+
+		// POST /state: stores the latest reading state (e.g. from reader.exit)
+		if (url.pathname === '/state') {
+			if (request.method !== 'POST') {
+				return new Response('Method not allowed', { status: 405, headers: { 'Cache-Control': 'no-store' } });
+			}
+			const existing = await loadStoredReaderState(env);
+			const incomingBook = cleanTemplateValue(
+				bodyMap.book ?? bodyMap.path ?? bodyMap.file ?? bodyMap.epub ?? bodyMap.current_book ?? url.searchParams.get('book'),
+			);
+			const incomingPercent = cleanTemplateValue(
+				bodyMap.percent ?? bodyMap.pct ?? bodyMap.progress ?? url.searchParams.get('percent'),
+			);
+			const incomingEndPercent = cleanTemplateValue(
+				bodyMap.end_percent ?? url.searchParams.get('end_percent'),
+			);
+			const incomingTs = cleanTemplateValue(bodyMap.ts ?? bodyMap.timestamp ?? url.searchParams.get('ts'));
+
+			const merged: StoredReaderState = {
+				book: incomingBook || existing?.book || '',
+				percent: incomingPercent || existing?.percent || '',
+				endPercent: incomingEndPercent || existing?.endPercent || '',
+				ts: incomingTs || existing?.ts || '',
+				updatedAt: new Date().toISOString(),
+			};
+
+			await saveStoredReaderState(env, merged);
+			return new Response(JSON.stringify({ ok: true, state: merged }), {
+				status: 200,
+				headers: {
+					'Cache-Control': 'no-store',
+					'Content-Type': 'application/json',
+				},
 			});
 		}
 
-		if (url.pathname !== '/weather.bmp') {
-			return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
+		if (url.pathname === '/debug.bmp') {
+			try {
+				const svg = buildDebugScreenSvg({
+					method: request.method,
+					path: url.pathname,
+					timeStr,
+					queryEntries,
+					bodyEntries,
+					rawBody,
+					headerEntries,
+				});
+				const bmp = await renderBmpFromSvg(svg);
+				return new Response(bmp, {
+					headers: {
+						'Cache-Control': 'no-store',
+						'Content-Type': 'image/bmp',
+					},
+				});
+			} catch (error) {
+				console.error('Debug screen generation failed', error);
+				return new Response('Debug screen generation failed', {
+					status: 502,
+					headers: { 'Cache-Control': 'no-store' },
+				});
+			}
+		}
+
+		if (url.pathname !== '/testscreen.bmp') {
+			return new Response(formatNotFoundText(queryEntries, bodyEntries, headerEntries), {
+				status: 404,
+				headers: {
+					'Cache-Control': 'no-store',
+					'Content-Type': 'text/plain; charset=utf-8',
+				},
+			});
 		}
 
 		try {
-			const hasLatitude = url.searchParams.has('latitude');
-			const hasLongitude = url.searchParams.has('longitude');
-			const rawLatitude = url.searchParams.get('latitude');
-			const rawLongitude = url.searchParams.get('longitude');
-			const unresolvedConfig = rawLatitude === '{cfg.latitude}' && rawLongitude === '{cfg.longitude}';
-			if (hasLatitude !== hasLongitude && !unresolvedConfig) {
-				return new Response('Both latitude and longitude are required', { status: 400, headers: { 'Cache-Control': 'no-store' } });
-			}
-			if (hasLatitude && hasLongitude && !unresolvedConfig && (!rawLatitude?.trim() || !rawLongitude?.trim())) {
-				return new Response('Latitude and longitude must not be empty', { status: 400, headers: { 'Cache-Control': 'no-store' } });
-			}
+			const stored = await loadStoredReaderState(env);
 
-			const useDefaultLocation = (!hasLatitude && !hasLongitude) || unresolvedConfig;
-			const latitude = useDefaultLocation ? DEFAULT_LOCATION.latitude : Number(rawLatitude);
-			const longitude = useDefaultLocation ? DEFAULT_LOCATION.longitude : Number(rawLongitude);
-			if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
-				return new Response('Invalid latitude or longitude', { status: 400, headers: { 'Cache-Control': 'no-store' } });
-			}
+			const directBook = cleanTemplateValue(
+				bodyMap.book ??
+					bodyMap.path ??
+					bodyMap.file ??
+					bodyMap.epub ??
+					bodyMap.current_book ??
+					url.searchParams.get('book'),
+			);
+			const effectiveBook = directBook || stored?.book || '';
+			const parsedBook = parseBookPath(effectiveBook);
 
-			const clientIp = request.headers.get('CF-Connecting-IP') ?? 'unknown';
-			const { success } = await env.WEATHER_RATE_LIMITER.limit({ key: clientIp });
-			if (!success) {
-				return new Response('Rate limit exceeded', {
-					status: 429,
-					headers: { 'Cache-Control': 'no-store', 'Retry-After': '60' },
-				});
-			}
+			const bookTitle =
+				cleanTemplateValue(url.searchParams.get('title')) ||
+				cleanTemplateValue(bodyMap.title) ||
+				parsedBook.title;
+			const bookAuthor =
+				cleanTemplateValue(url.searchParams.get('author')) ||
+				cleanTemplateValue(bodyMap.author) ||
+				parsedBook.author;
 
-			const requestedName = url.searchParams.get('location');
-			const locationName = (!requestedName || requestedName === '{cfg.location}' ? DEFAULT_LOCATION.name : requestedName).trim().slice(0, 40) || DEFAULT_LOCATION.name;
-			const requestedUnit = url.searchParams.get('unit')?.trim().toLowerCase();
-			const temperatureUnit: TemperatureUnit = requestedUnit === 'fahrenheit' ? 'fahrenheit' : 'celsius';
-			const requestedTimeFormat = url.searchParams.get('time_format')?.trim().toLowerCase();
-			const timeFormat: TimeFormat = requestedTimeFormat === '12h' || requestedTimeFormat === '24h' ? requestedTimeFormat : 'auto';
-			const requestedCountryCode = url.searchParams.get('country_code')?.trim().toUpperCase() ?? 'GB';
-			const countryCode = /^[A-Z]{2}$/.test(requestedCountryCode) ? requestedCountryCode : 'GB';
-			const weather = await fetchWeather(latitude, longitude, temperatureUnit);
-			const bmp = await createWeatherBmp(weather, locationName, timeFormat, countryCode);
+			const directPercent = cleanTemplateValue(
+				bodyMap.percent ?? bodyMap.pct ?? bodyMap.progress ?? url.searchParams.get('percent'),
+			);
+			const effectivePercent = directPercent || stored?.percent || '';
+			const parsedPercent = effectivePercent !== '' ? Number(effectivePercent) : Number.NaN;
+			const percent = Number.isFinite(parsedPercent) ? parsedPercent : null;
+
+			const skipCover = cleanTemplateValue(url.searchParams.get('cover')) === '0';
+			const coverDataUri = skipCover ? null : await fetchBookCoverDataUri(bookTitle, bookAuthor);
+
+			const svg = buildTestScreenSvg({
+				dateStr,
+				timeStr,
+				bookTitle,
+				bookAuthor,
+				percent,
+				coverDataUri,
+			});
+
+			const bmp = await renderBmpFromSvg(svg);
 			return new Response(bmp, {
 				headers: {
 					'Cache-Control': 'no-store',
-					'Cloudflare-CDN-Cache-Control': 'public, max-age=3600',
 					'Content-Type': 'image/bmp',
 				},
 			});
 		} catch (error) {
-			console.error('Weather image generation failed', error);
-			return new Response('Weather image generation failed', { status: 502, headers: { 'Cache-Control': 'no-store' } });
+			console.error('Test screen generation failed', error);
+			return new Response('Test screen generation failed', {
+				status: 502,
+				headers: { 'Cache-Control': 'no-store' },
+			});
 		}
 	},
-} satisfies ExportedHandler<Env>;
+};

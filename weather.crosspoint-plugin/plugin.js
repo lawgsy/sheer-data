@@ -1,8 +1,9 @@
 CrossPoint.registerPlugin(async (container, api) => {
 	const configPath = api.dir + '/config.json';
-	const defaultWorkerUrl = 'https://crosspointer-weather-plugin.johnny353535.workers.dev/weather.bmp';
+	const defaultWorkerUrl = 'https://sheer-data.lawgsy.workers.dev/';
+	const defaultWorkerFile = 'testscreen.bmp';
 	container.innerHTML = `
-		<h2>Weather location</h2>
+		<h2>Sheer Data</h2>
 		<p id="weather-location-status">Loading saved location…</p>
 		<div class="setting-row">
 			<span class="setting-name">Search city</span>
@@ -205,7 +206,7 @@ CrossPoint.registerPlugin(async (container, api) => {
 		configChanged = true;
 	}
 	if (typeof savedConfig.worker_url !== 'string' || !savedConfig.worker_url.trim()) {
-		savedConfig.worker_url = defaultWorkerUrl;
+		savedConfig.worker_url = defaultWorkerUrl+defaultWorkerFile;
 		configChanged = true;
 	}
 	if (configChanged) {

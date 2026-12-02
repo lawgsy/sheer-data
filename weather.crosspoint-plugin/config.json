@@ -1,5 +1,6 @@
 {
-  "worker_url": "https://crosspointer-weather-plugin.johnny353535.workers.dev/weather.bmp",
+  "worker_url": "https://sheer-data.lawgsy.workers.dev/",
+  "worker_file": "testscreen.bmp",
   "latitude": "52.52",
   "longitude": "13.405",
   "city": "Berlin",

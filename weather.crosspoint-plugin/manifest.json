@@ -1,8 +1,8 @@
 {
-  "name": "weather",
-  "title": "Weather",
+  "name": "sheer-data",
+  "title": "Sheer Data",
   "mount": "settings",
-  "description": "Local weather on your sleep screen. Set your location in the plugin settings in your reader's web UI..",
+  "description": "A CrossPoint plugin that sheerly displays data on the screen.",
   "version": "0.1.0",
   "files": [
     "manifest.json",
