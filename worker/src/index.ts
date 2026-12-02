@@ -22,7 +22,7 @@ const fonts = {
 
 const normalFont = 'Inter';
 const titleFont = 'Abril Fatface';
-const authorFont = 'Vollkorn';
+const authorFont = 'Berkshire Swash';
 
 interface Env {
 	READER_STATE?: KVNamespace;
@@ -119,72 +119,171 @@ function formatPrettyDateTime(date: Date, timeZone: string): { dateStr: string; 
 	};
 }
 
-const NOISE_FOLDERS = new Set([
+const JUNK_FOLDERS = new Set([
 	'books',
 	'book',
-	'ebooks',
 	'ebook',
+	'ebooks',
 	'library',
 	'calibre',
-	'somejunk',
-	'blabla',
-	'deepdirectory',
+	'downloads',
+	'download',
+	'new',
+	'unsorted',
+	'misc',
+	'other',
+	'fiction',
+	'nonfiction',
+	'fantasy',
+	'scifi',
+	'sci-fi',
+	'tmp',
+	'temp',
+	'read',
+	'unread',
+	'reading'
 ]);
 
-function normalizeAuthorName(rawAuthor: string): string {
-	const cleaned = rawAuthor.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
-	const commaMatch = /^([^,]+),\s*([^,]+)$/.exec(cleaned);
-	if (commaMatch && !/\b(and|et al\.?)\b|&/i.test(cleaned)) {
-		return `${commaMatch[2].trim()} ${commaMatch[1].trim()}`;
-	}
-	return cleaned;
+const NOISE_TAGS_REGEX =
+	/\b(epub|mobi|azw3?|pdf|retail|scan|v\d+|vol\.?\s*\d+|book\s*\d+|unabridged|fixed\s*layout)\b/gi;
+
+function cleanExtension(filename: string): string {
+	return filename.replace(/\.(epub|mobi|azw3|azw|pdf|fb2|djvu|cbz|cbr|txt|rtf)$/i, '').trim();
 }
 
-function cleanTitleString(rawTitle: string): string {
-	return rawTitle
-		.replace(/^\s*[\[(]\d{4}[\])]\s*[-–—:]?\s*/g, '')
-		.replace(/^\s*\d{4}\s*[-–—]\s*/g, '')
-		.replace(/_/g, ' ')
+function stripLeadingIndex(text: string): string {
+	return text
+		.replace(/^\s*[\[(]?\d{4}[\])]?\s*[-–—:]?\s*/g, '')
+		.replace(/^\s*[\[(]?\d{1,3}(?:\.\d+)?[\])]?\s*[-–—:.]?\s*/g, '')
+		.trim();
+}
+
+function extractBracketNotes(text: string): { cleaned: string; notes: string[] } {
+	const notes: string[] = [];
+	const stripped = text.replace(/(\([^)]*\)|\[[^\]]*\])/g, (_, match: string) => {
+		notes.push(match.slice(1, -1).trim());
+		return ' ';
+	});
+	return {
+		cleaned: stripped.replace(/\s+/g, ' ').trim(),
+		notes,
+	};
+}
+
+function normalizeInvertedName(name: string): string {
+	const trimmed = name.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+	if (!trimmed.includes(',')) return trimmed;
+	if (/\b(and|et al\.?)\b|&/i.test(trimmed)) return trimmed;
+
+	const parts = trimmed
+		.split(',')
+		.map((p) => p.trim())
+		.filter(Boolean);
+
+	// Flip short comma pairs like "Abercrombie, Joe" -> "Joe Abercrombie"
+	if (parts.length === 2 && parts[0].split(/\s+/).length <= 2 && parts[1].split(/\s+/).length <= 3) {
+		return `${parts[1]} ${parts[0]}`;
+	}
+	return trimmed;
+}
+
+function looksLikeSeriesFolder(segment: string): boolean {
+	const trimmed = segment.replace(/_/g, ' ').trim();
+	return /^(\d+\s*[.):-]\s*|(?:book|vol\.?|volume|series)\s*\d*\b)/i.test(trimmed);
+}
+
+function looksLikePersonName(str: string, allowSingleSurname = false): boolean {
+	const cleaned = normalizeInvertedName(str)
+		.replace(/[^a-zA-Z.'\-\s]/g, '')
+		.trim();
+	const words = cleaned.split(/\s+/).filter(Boolean);
+
+	if (allowSingleSurname && words.length === 1) {
+		return /^[A-Z][a-zA-Z.'-]{2,}$/.test(words[0]);
+	}
+
+	if (words.length < 2 || words.length > 4) return false;
+
+	const lowerWords = words.map((w) => w.toLowerCase());
+	if (['the', 'a', 'an', 'of', 'and', 'in', 'on', 'to', 'for'].some((w) => lowerWords.includes(w))) {
+		return false;
+	}
+
+	return words.every((w) => /^[A-Z][a-zA-Z.'-]*$/.test(w));
+}
+
+function isMeaningfulFolder(segment: string): boolean {
+	const cleaned = segment.replace(/_/g, ' ').trim();
+	const lower = cleaned.toLowerCase();
+	if (!lower || lower.length <= 1) return false; // skips single-letter folders like "X", "u"
+	if (/^\d+$/.test(lower)) return false;
+	if (JUNK_FOLDERS.has(lower)) return false;
+	return true;
+}
+
+function normalizePhraseForCompare(str: string): string {
+	return normalizeInvertedName(str.replace(/_/g, ' '))
+		.toLowerCase()
+		.replace(/[^a-z0-9\s]/g, ' ')
 		.replace(/\s+/g, ' ')
 		.trim();
 }
 
-function looksLikeSeriesFolder(segment: string): boolean {
-	const trimmed = segment.trim();
-	return /^(\d+\s*[.):-]\s*|(?:book|vol\.?|volume)\s*\d+\b)/i.test(trimmed);
+function escapeRegExp(str: string): string {
+	return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-type BookFormatRule = (segments: string[], fileStem: string) => { title: string; author: string } | null;
+function extractSharedFolderAuthor(
+	withoutNoise: string,
+	dirSegments: string[],
+): { author: string; remainingTitle: string } | null {
+	const normFile = ` ${normalizePhraseForCompare(withoutNoise)} `;
+	if (!normFile.trim()) return null;
 
-const BOOK_FORMAT_RULES: BookFormatRule[] = [
-	(_segments, fileStem) => {
-		const dashMatch = /^(.+?)\s+-\s+(.+)$/.exec(fileStem);
-		if (!dashMatch) return null;
-		const author = normalizeAuthorName(dashMatch[1]);
-		const title = cleanTitleString(dashMatch[2]);
-		if (!author || !title) return null;
-		return { title, author };
-	},
-	(segments, fileStem) => {
-		const dirSegments = segments.slice(0, -1).filter((s) => s.trim().length > 0);
-		if (dirSegments.length === 0) return null;
+	// Search from innermost meaningful folder outward
+	for (let i = dirSegments.length - 1; i >= 0; i--) {
+		const rawSeg = dirSegments[i].replace(/_/g, ' ').trim();
+		if (looksLikeSeriesFolder(rawSeg)) continue;
 
-		const title = cleanTitleString(fileStem);
-		if (!title) return null;
+		const normalizedSeg = normalizeInvertedName(rawSeg);
+		const normSeg = normalizePhraseForCompare(normalizedSeg);
+		if (!normSeg) continue;
 
-		for (let i = dirSegments.length - 1; i >= 0; i--) {
-			const candidate = dirSegments[i].trim();
-			if (NOISE_FOLDERS.has(candidate.toLowerCase())) continue;
-			if (looksLikeSeriesFolder(candidate)) continue;
+		// 1. Full folder name (or inverted "Last, First" -> "First Last") appears in filename
+		if (normFile.includes(` ${normSeg} `)) {
+			const stripped = withoutNoise
+				.replace(new RegExp(escapeRegExp(normalizedSeg), 'i'), ' ')
+				.replace(new RegExp(escapeRegExp(rawSeg), 'i'), ' ')
+				.replace(/\s*[-–—|]\s*/g, ' ')
+				.replace(/\s+/g, ' ')
+				.trim();
+
 			return {
-				title,
-				author: normalizeAuthorName(candidate),
+				author: normalizedSeg,
+				remainingTitle: stripLeadingIndex(stripped),
 			};
 		}
 
-		return null;
-	},
-];
+		// 2. A word/token of length >= 4 from the folder (e.g. "Pratchett") appears in filename
+		const segTokens = normSeg.split(' ').filter((w) => w.length >= 4);
+		for (const token of segTokens) {
+			if (normFile.includes(` ${token} `)) {
+				const stripped = withoutNoise
+					.replace(new RegExp(`\\b${escapeRegExp(token)}\\b`, 'i'), ' ')
+					.replace(/\s*[-–—|]\s*/g, ' ')
+					.replace(/\s+/g, ' ')
+					.trim();
+
+				return {
+					author: normalizedSeg,
+					remainingTitle: stripLeadingIndex(stripped),
+				};
+			}
+		}
+	}
+
+	return null;
+}
 
 function parseBookPath(rawBook: string): { title: string; author: string } {
 	const cleanedBook = cleanTemplateValue(rawBook);
@@ -194,17 +293,112 @@ function parseBookPath(rawBook: string): { title: string; author: string } {
 
 	const normalizedPath = cleanedBook.replace(/\\/g, '/').trim();
 	const segments = normalizedPath.split('/').filter(Boolean);
-	const rawFileName = segments[segments.length - 1] ?? normalizedPath;
-	const fileStem = rawFileName.replace(/\.(epub|txt|pdf|mobi|azw3|fb2|cbz|cbr)$/i, '').trim();
+	const rawFile = segments[segments.length - 1] ?? normalizedPath;
+	const dirSegments = segments.slice(0, -1).filter(isMeaningfulFolder);
 
-	for (const rule of BOOK_FORMAT_RULES) {
-		const matched = rule(segments, fileStem);
-		if (matched) return matched;
+	const withoutExt = cleanExtension(rawFile).replace(/_/g, ' ');
+	const { cleaned: withoutBrackets } = extractBracketNotes(withoutExt);
+	const withoutNoise = withoutBrackets.replace(NOISE_TAGS_REGEX, ' ').replace(/\s+/g, ' ').trim();
+
+	let author = '';
+	let title = stripLeadingIndex(withoutNoise);
+
+	// Rule 0: If a substring appears in both a meaningful folder and the filename, it is likely the author
+	const sharedAuthor = extractSharedFolderAuthor(withoutNoise, dirSegments);
+	if (sharedAuthor) {
+		author = sharedAuthor.author;
+		title = sharedAuthor.remainingTitle || stripLeadingIndex(withoutNoise);
+	}
+
+	// Rule 1: Filename contains a separator like "Title - Author", "Author - Title", or "Wyrd Sisters -Pratchett"
+	const dashSplit = withoutNoise.split(/\s*[-–—]\s*|\s+-/);
+	if (dashSplit.length >= 2) {
+		const left = stripLeadingIndex(dashSplit[0]);
+		const right = stripLeadingIndex(dashSplit.slice(1).join(' - '));
+		const leftIsName = looksLikePersonName(left, false);
+		const rightIsName = looksLikePersonName(right, true);
+
+		const folderAuthor = dirSegments
+			.map((s) => normalizeInvertedName(s.replace(/_/g, ' ').trim()))
+			.find((s) => !looksLikeSeriesFolder(s));
+
+		const normLeft = normalizePhraseForCompare(left);
+		const normRight = normalizePhraseForCompare(right);
+		const folderLower = folderAuthor ? normalizePhraseForCompare(folderAuthor) : '';
+
+		if (rightIsName && !leftIsName) {
+			title = left;
+			author = author || normalizeInvertedName(right);
+		} else if (leftIsName && !rightIsName) {
+			author = author || normalizeInvertedName(left);
+			title = right;
+		} else if (leftIsName && rightIsName) {
+			if (folderLower && normLeft === folderLower && normRight !== folderLower) {
+				author = normalizeInvertedName(left);
+				title = right;
+			} else if (folderLower && normRight === folderLower && normLeft !== folderLower) {
+				title = left;
+				author = normalizeInvertedName(right);
+			} else {
+				const leftHasTitlePunctuation = /[:?!]/.test(left);
+				const rightHasTitlePunctuation = /[:?!]/.test(right);
+
+				if (leftHasTitlePunctuation && !rightHasTitlePunctuation) {
+					title = left;
+					author = author || normalizeInvertedName(right);
+				} else if (rightHasTitlePunctuation && !leftHasTitlePunctuation) {
+					author = author || normalizeInvertedName(left);
+					title = right;
+				} else {
+					author = author || normalizeInvertedName(left);
+					title = right;
+				}
+			}
+		}
+	}
+
+	// Rule 2: Check meaningful parent folders for an author name if not found yet
+	if (!author && dirSegments.length > 0) {
+		for (let i = dirSegments.length - 1; i >= 0; i--) {
+			const candidateSeg = dirSegments[i].replace(/_/g, ' ').trim();
+			if (looksLikeSeriesFolder(candidateSeg)) continue;
+
+			if (looksLikePersonName(candidateSeg, false) || candidateSeg.includes(',')) {
+				author = normalizeInvertedName(candidateSeg);
+				break;
+			}
+		}
+
+		// Fallback folder pass: take nearest non-series meaningful folder even if lowercase
+		if (!author) {
+			for (let i = dirSegments.length - 1; i >= 0; i--) {
+				const candidateSeg = dirSegments[i].replace(/_/g, ' ').trim();
+				if (looksLikeSeriesFolder(candidateSeg)) continue;
+				author = normalizeInvertedName(candidateSeg);
+				break;
+			}
+		}
+	}
+
+	// Rule 3: Filename without separator like "Terry Pratchett wyrd Sisters"
+	if (!author && title) {
+		const words = title.split(/\s+/);
+		if (words.length >= 4) {
+			const firstTwo = `${words[0]} ${words[1]}`;
+			const lastTwo = `${words[words.length - 2]} ${words[words.length - 1]}`;
+			if (looksLikePersonName(firstTwo, false)) {
+				author = firstTwo;
+				title = stripLeadingIndex(words.slice(2).join(' '));
+			} else if (looksLikePersonName(lastTwo, false)) {
+				author = lastTwo;
+				title = stripLeadingIndex(words.slice(0, -2).join(' '));
+			}
+		}
 	}
 
 	return {
-		title: cleanTitleString(fileStem) || 'Untitled',
-		author: 'Unknown Author',
+		title: title || 'Untitled',
+		author: author || 'Unknown Author',
 	};
 }
 
@@ -505,7 +699,6 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 	return buffer;
 }
 
-
 async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 	await initializeWasm();
 	const renderer = new Resvg(svg, {
@@ -514,7 +707,11 @@ async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 		font: {
 			defaultFontFamily: 'Inter',
 			// fontBuffers: [new Uint8Array(interFont), new Uint8Array(barrioFont)],
-			fontBuffers: [new Uint8Array(fonts[normalFont]), new Uint8Array(fonts[titleFont]), new Uint8Array(fonts[authorFont])],
+			fontBuffers: [
+				new Uint8Array(fonts[normalFont]),
+				new Uint8Array(fonts[titleFont]),
+				new Uint8Array(fonts[authorFont]),
+			],
 			loadSystemFonts: false,
 			sansSerifFamily: 'Inter',
 		},
