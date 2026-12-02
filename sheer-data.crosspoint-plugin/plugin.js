@@ -206,7 +206,8 @@ CrossPoint.registerPlugin(async (container, api) => {
 		configChanged = true;
 	}
 	if (typeof savedConfig.worker_url !== 'string' || !savedConfig.worker_url.trim()) {
-		savedConfig.worker_url = defaultWorkerUrl+defaultWorkerFile;
+		savedConfig.worker_url = defaultWorkerUrl
+		savedConfig.worker_file = defaultWorkerFile;
 		configChanged = true;
 	}
 	if (configChanged) {

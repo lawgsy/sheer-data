@@ -28,18 +28,33 @@ interface Env {
 	READER_STATE?: KVNamespace;
 }
 
+interface ExitRecord {
+	book: string;
+	percent: string;
+	endPercent: string;
+	ts: string;
+	exitedAt: string;
+}
+
 interface StoredReaderState {
 	book: string;
 	percent: string;
 	endPercent: string;
 	ts: string;
 	updatedAt: string;
+	coverBookKey?: string;
+	lastCoverDataUri?: string;
+	lastRenderedKey?: string;
+	recentExits: ExitRecord[];
 }
 
 const WIDTH = 480;
 const HEIGHT = 800;
 const ROW_BYTES = WIDTH / 8;
 const STATE_KEY = 'latest_reader_state';
+const MAX_RECENT_EXITS = 5;
+const COVER_TIMEOUT_MS = 2500;
+const MAX_CACHED_COVER_CHARS = 1_500_000;
 
 let wasmReady: Promise<void> | undefined;
 let memoryStateFallback: StoredReaderState | null = null;
@@ -53,9 +68,25 @@ function cleanTemplateValue(value: string | undefined | null): string {
 	if (typeof value !== 'string') return '';
 	const trimmed = value.trim();
 	if (!trimmed) return '';
-	// CrossPoint leaves unrecognized/unexpanded placeholders as literal "{...}"
 	if (/^\{[a-zA-Z0-9_.-]+\}$/.test(trimmed)) return '';
 	return trimmed;
+}
+
+function parsePercentValue(raw: string): number | null {
+	const cleaned = cleanTemplateValue(raw).replace(/%$/, '').trim();
+	if (!cleaned) return null;
+	const num = Number(cleaned);
+	if (!Number.isFinite(num)) return null;
+	return Math.max(0, Math.min(100, num));
+}
+
+function resolveDisplayPercent(rawPercent: string, rawEndPercent: string): number | null {
+	const p = parsePercentValue(rawPercent);
+	const endP = parsePercentValue(rawEndPercent);
+	if (endP !== null && endP >= 100) return 100;
+	if (p !== null) return p;
+	if (endP !== null) return endP;
+	return null;
 }
 
 function escapeXml(value: string): string {
@@ -141,7 +172,7 @@ const JUNK_FOLDERS = new Set([
 	'temp',
 	'read',
 	'unread',
-	'reading'
+	'reading',
 ]);
 
 const NOISE_TAGS_REGEX =
@@ -180,7 +211,6 @@ function normalizeInvertedName(name: string): string {
 		.map((p) => p.trim())
 		.filter(Boolean);
 
-	// Flip short comma pairs like "Abercrombie, Joe" -> "Joe Abercrombie"
 	if (parts.length === 2 && parts[0].split(/\s+/).length <= 2 && parts[1].split(/\s+/).length <= 3) {
 		return `${parts[1]} ${parts[0]}`;
 	}
@@ -215,7 +245,7 @@ function looksLikePersonName(str: string, allowSingleSurname = false): boolean {
 function isMeaningfulFolder(segment: string): boolean {
 	const cleaned = segment.replace(/_/g, ' ').trim();
 	const lower = cleaned.toLowerCase();
-	if (!lower || lower.length <= 1) return false; // skips single-letter folders like "X", "u"
+	if (!lower || lower.length <= 1) return false;
 	if (/^\d+$/.test(lower)) return false;
 	if (JUNK_FOLDERS.has(lower)) return false;
 	return true;
@@ -240,7 +270,6 @@ function extractSharedFolderAuthor(
 	const normFile = ` ${normalizePhraseForCompare(withoutNoise)} `;
 	if (!normFile.trim()) return null;
 
-	// Search from innermost meaningful folder outward
 	for (let i = dirSegments.length - 1; i >= 0; i--) {
 		const rawSeg = dirSegments[i].replace(/_/g, ' ').trim();
 		if (looksLikeSeriesFolder(rawSeg)) continue;
@@ -249,7 +278,6 @@ function extractSharedFolderAuthor(
 		const normSeg = normalizePhraseForCompare(normalizedSeg);
 		if (!normSeg) continue;
 
-		// 1. Full folder name (or inverted "Last, First" -> "First Last") appears in filename
 		if (normFile.includes(` ${normSeg} `)) {
 			const stripped = withoutNoise
 				.replace(new RegExp(escapeRegExp(normalizedSeg), 'i'), ' ')
@@ -264,7 +292,6 @@ function extractSharedFolderAuthor(
 			};
 		}
 
-		// 2. A word/token of length >= 4 from the folder (e.g. "Pratchett") appears in filename
 		const segTokens = normSeg.split(' ').filter((w) => w.length >= 4);
 		for (const token of segTokens) {
 			if (normFile.includes(` ${token} `)) {
@@ -303,14 +330,12 @@ function parseBookPath(rawBook: string): { title: string; author: string } {
 	let author = '';
 	let title = stripLeadingIndex(withoutNoise);
 
-	// Rule 0: If a substring appears in both a meaningful folder and the filename, it is likely the author
 	const sharedAuthor = extractSharedFolderAuthor(withoutNoise, dirSegments);
 	if (sharedAuthor) {
 		author = sharedAuthor.author;
 		title = sharedAuthor.remainingTitle || stripLeadingIndex(withoutNoise);
 	}
 
-	// Rule 1: Filename contains a separator like "Title - Author", "Author - Title", or "Wyrd Sisters -Pratchett"
 	const dashSplit = withoutNoise.split(/\s*[-–—]\s*|\s+-/);
 	if (dashSplit.length >= 2) {
 		const left = stripLeadingIndex(dashSplit[0]);
@@ -357,7 +382,6 @@ function parseBookPath(rawBook: string): { title: string; author: string } {
 		}
 	}
 
-	// Rule 2: Check meaningful parent folders for an author name if not found yet
 	if (!author && dirSegments.length > 0) {
 		for (let i = dirSegments.length - 1; i >= 0; i--) {
 			const candidateSeg = dirSegments[i].replace(/_/g, ' ').trim();
@@ -369,7 +393,6 @@ function parseBookPath(rawBook: string): { title: string; author: string } {
 			}
 		}
 
-		// Fallback folder pass: take nearest non-series meaningful folder even if lowercase
 		if (!author) {
 			for (let i = dirSegments.length - 1; i >= 0; i--) {
 				const candidateSeg = dirSegments[i].replace(/_/g, ' ').trim();
@@ -380,7 +403,6 @@ function parseBookPath(rawBook: string): { title: string; author: string } {
 		}
 	}
 
-	// Rule 3: Filename without separator like "Terry Pratchett wyrd Sisters"
 	if (!author && title) {
 		const words = title.split(/\s+/);
 		if (words.length >= 4) {
@@ -431,37 +453,89 @@ function getProgressCaption(percent: number): string {
 	return 'Just started';
 }
 
-async function fetchBookCoverDataUri(title: string, author: string): Promise<string | null> {
-	if (!title || title === 'No Book Open') return null;
-
-	const searchUrl = new URL('https://openlibrary.org/search.json');
-	searchUrl.searchParams.set('title', title);
-	if (author && author !== 'Unknown Author') {
-		searchUrl.searchParams.set('author', author);
+async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit, timeoutMs: number): Promise<Response> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		return await fetch(input, { ...init, signal: controller.signal });
+	} finally {
+		clearTimeout(timer);
 	}
-	searchUrl.searchParams.set('limit', '1');
+}
 
-	const searchRes = await fetch(searchUrl, {
-		headers: { Accept: 'application/json' },
-	});
-	if (!searchRes.ok) return null;
+interface CoverFetchResult {
+	coverDataUri: string | null;
+	coverStatus: string | null;
+	fromCache: boolean;
+	blackCover: boolean;
+}
 
-	const searchData = (await searchRes.json()) as {
-		docs?: Array<{ cover_i?: number }>;
-	};
-	const coverId = searchData.docs?.[0]?.cover_i;
-	if (!coverId) return null;
-
-	const imgRes = await fetch(`https://covers.openlibrary.org/b/id/${coverId}-L.jpg`);
-	if (!imgRes.ok) return null;
-
-	const bytes = new Uint8Array(await imgRes.arrayBuffer());
-	let binary = '';
-	const chunkSize = 0x8000;
-	for (let i = 0; i < bytes.length; i += chunkSize) {
-		binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+async function fetchBookCoverDataUri(
+	title: string,
+	author: string,
+	cachedBookKey?: string,
+	cachedCoverUri?: string,
+): Promise<CoverFetchResult> {
+	if (!title || title === 'No Book Open') {
+		return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: false };
 	}
-	return `data:image/jpeg;base64,${btoa(binary)}`;
+
+	const bookKey = `${title.toLowerCase().trim()}|||${(author || '').toLowerCase().trim()}`;
+	if (cachedCoverUri && cachedBookKey === bookKey) {
+		return { coverDataUri: cachedCoverUri, coverStatus: null, fromCache: true, blackCover: false };
+	}
+
+	try {
+		const searchUrl = new URL('https://openlibrary.org/search.json');
+		searchUrl.searchParams.set('title', title);
+		if (author && author !== 'Unknown Author') {
+			searchUrl.searchParams.set('author', author);
+		}
+		searchUrl.searchParams.set('limit', '1');
+
+		const searchRes = await fetchWithTimeout(
+			searchUrl,
+			{ headers: { Accept: 'application/json' } },
+			COVER_TIMEOUT_MS,
+		);
+		if (!searchRes.ok) {
+			// API returned an error (e.g., 503): render a solid black cover instead of failing
+			return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
+		}
+
+		const searchData = (await searchRes.json()) as {
+			docs?: Array<{ cover_i?: number }>;
+		};
+		const coverId = searchData.docs?.[0]?.cover_i;
+		if (!coverId) {
+			return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
+		}
+
+		const imgRes = await fetchWithTimeout(
+			`https://covers.openlibrary.org/b/id/${coverId}-L.jpg`,
+			{},
+			COVER_TIMEOUT_MS,
+		);
+		if (!imgRes.ok) {
+			return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
+		}
+
+		const bytes = new Uint8Array(await imgRes.arrayBuffer());
+		// const bytes = new Uint8Array(new ArrayBuffer(0)); // Placeholder for testing without actual fetch
+		let binary = '';
+		const chunkSize = 0x8000;
+		for (let i = 0; i < bytes.length; i += chunkSize) {
+			binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+		}
+		return {
+			coverDataUri: `data:image/jpeg;base64,${btoa(binary)}`,
+			coverStatus: null,
+			fromCache: false,
+			blackCover: false,
+		};
+	} catch {
+		return { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: true };
+	}
 }
 
 interface ScreenPayload {
@@ -471,39 +545,51 @@ interface ScreenPayload {
 	bookAuthor: string;
 	percent: number | null;
 	coverDataUri: string | null;
+	coverStatus: string | null;
+	blackCover: boolean;
 }
 
 function buildTestScreenSvg(data: ScreenPayload): string {
 	const margin = 32;
 	const innerWidth = WIDTH - margin * 2;
 
-	// Fixed vertical anchors near the lower portion of the screen
 	const authorY = 650;
-	// const authorY = 598;
 	const progressLabelY = 700;
-	const progressBarY = progressLabelY + 12; // 648
+	const progressBarY = progressLabelY + 12;
 	const progressBarHeight = 12;
 	const footerLineY = 738;
 	const footerTextY = 766;
+
+	const bgColor = data.blackCover ? '#000000' : '#ffffff';
+	const fgColor = data.blackCover ? '#ffffff' : '#000000';
+	const barTrackColor = data.blackCover ? '#333333' : '#d4d4d4';
+	const barFillColor = data.blackCover ? '#ffffff' : '#000000';
 
 	const svgParts: string[] = [
 		`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
 		`<defs>`,
 		`<linearGradient id="bottomFade" x1="0" y1="0" x2="0" y2="1">`,
 		`<stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>`,
-		`<stop offset="68%" stop-color="#ffffff" stop-opacity="0"/>`,
+		`<stop offset="50%" stop-color="#ffffff" stop-opacity="0"/>`,
+		`<stop offset="68%" stop-color="#ffffff" stop-opacity=".25"/>`,
 		`<stop offset="78%" stop-color="#ffffff" stop-opacity="0.55"/>`,
 		`<stop offset="88%" stop-color="#ffffff" stop-opacity="0.92"/>`,
 		`<stop offset="96%" stop-color="#ffffff" stop-opacity="1"/>`,
 		`</linearGradient>`,
 		`</defs>`,
-		`<rect width="${WIDTH}" height="${HEIGHT}" fill="#ffffff"/>`,
+		`<rect width="${WIDTH}" height="${HEIGHT}" fill="${bgColor}"/>`,
 	];
 
-	if (data.coverDataUri) {
+	if (data.coverDataUri && !data.blackCover) {
 		svgParts.push(
 			`<image href="${data.coverDataUri}" x="0" y="0" width="${WIDTH}" height="${HEIGHT}" preserveAspectRatio="xMidYMid slice"/>`,
 			`<rect x="0" y="0" width="${WIDTH}" height="${HEIGHT}" fill="url(#bottomFade)"/>`,
+		);
+	}
+
+	if (data.coverStatus) {
+		svgParts.push(
+			`<text x="${WIDTH - margin}" y="36" text-anchor="end" font-family="${normalFont}" font-size="12" font-weight="600" fill="${fgColor}">${escapeXml(data.coverStatus)}</text>`,
 		);
 	}
 
@@ -516,14 +602,14 @@ function buildTestScreenSvg(data: ScreenPayload): string {
 	titleLines.forEach((line, index) => {
 		const lineY = firstTitleY + index * titleLineHeight;
 		svgParts.push(
-			`<text x="${margin}" y="${lineY}" font-family="${titleFont}" font-size="${titleFontSize}" font-weight="400" fill="#000000">${escapeXml(line)}</text>`,
+			`<text x="${margin}" y="${lineY}" font-family="${titleFont}" font-size="${titleFontSize}" font-weight="400" fill="${fgColor}">${escapeXml(line)}</text>`,
 		);
 	});
 
 	if (data.bookAuthor) {
 		const authorText = wrapText(data.bookAuthor, 38, 1)[0] ?? data.bookAuthor;
 		svgParts.push(
-			`<text x="${margin}" y="${authorY}" font-family="${authorFont}" font-size="20" font-weight="600" fill="#000000">${escapeXml(authorText)}</text>`,
+			`<text x="${margin}" y="${authorY}" font-family="${authorFont}" font-size="20" font-weight="600" fill="${fgColor}">${escapeXml(authorText)}</text>`,
 		);
 	}
 
@@ -534,21 +620,25 @@ function buildTestScreenSvg(data: ScreenPayload): string {
 		const fillWidth = Math.round((innerWidth * clamped) / 100);
 
 		svgParts.push(
-			`<text x="${margin}" y="${progressLabelY}" font-family="${normalFont}" font-size="15" font-weight="700" fill="#000000">${rounded}%</text>`,
-			`<text x="${WIDTH - margin}" y="${progressLabelY}" text-anchor="end" font-family="${normalFont}" font-size="14" font-weight="500" fill="#000000">${escapeXml(caption)}</text>`,
-			`<rect x="${margin}" y="${progressBarY}" width="${innerWidth}" height="${progressBarHeight}" fill="#d4d4d4"/>`,
+			`<text x="${margin}" y="${progressLabelY}" font-family="${normalFont}" font-size="15" font-weight="700" fill="${fgColor}">${rounded}%</text>`,
+			`<text x="${WIDTH - margin}" y="${progressLabelY}" text-anchor="end" font-family="${normalFont}" font-size="14" font-weight="500" fill="${fgColor}">${escapeXml(caption)}</text>`,
+			`<rect x="${margin}" y="${progressBarY}" width="${innerWidth}" height="${progressBarHeight}" fill="${barTrackColor}"/>`,
 		);
 		if (fillWidth > 0) {
 			svgParts.push(
-				`<rect x="${margin}" y="${progressBarY}" width="${fillWidth}" height="${progressBarHeight}" fill="#000000"/>`,
+				`<rect x="${margin}" y="${progressBarY}" width="${fillWidth}" height="${progressBarHeight}" fill="${barFillColor}"/>`,
 			);
 		}
+	} else {
+		svgParts.push(
+			`<text x="${margin}" y="${progressBarY + 10}" font-family="${normalFont}" font-size="14" font-weight="500" fill="${fgColor}">${escapeXml('Progress will be shown on next sleep')}</text>`,
+		);
 	}
 
 	svgParts.push(
-		`<line x1="${margin}" y1="${footerLineY}" x2="${WIDTH - margin}" y2="${footerLineY}" stroke="#000000" stroke-width="1.5"/>`,
-		`<text x="${margin}" y="${footerTextY}" font-family="${normalFont}" font-size="14" font-weight="700" fill="#000000">${escapeXml(data.dateStr)}</text>`,
-		`<text x="${WIDTH - margin}" y="${footerTextY}" text-anchor="end" font-family="${normalFont}" font-size="13" font-weight="500" fill="#000000">${escapeXml(data.timeStr)}</text>`,
+		`<line x1="${margin}" y1="${footerLineY}" x2="${WIDTH - margin}" y2="${footerLineY}" stroke="${fgColor}" stroke-width="1.5"/>`,
+		`<text x="${margin}" y="${footerTextY}" font-family="${normalFont}" font-size="14" font-weight="700" fill="${fgColor}">${escapeXml(data.dateStr)}</text>`,
+		`<text x="${WIDTH - margin}" y="${footerTextY}" text-anchor="end" font-family="${normalFont}" font-size="13" font-weight="500" fill="${fgColor}">${escapeXml(data.timeStr)}</text>`,
 	);
 
 	svgParts.push(`</svg>`);
@@ -559,6 +649,7 @@ function buildDebugScreenSvg(params: {
 	method: string;
 	path: string;
 	timeStr: string;
+	storedState: StoredReaderState | null;
 	queryEntries: Array<[string, string]>;
 	bodyEntries: Array<[string, string]>;
 	rawBody: string;
@@ -613,6 +704,17 @@ function buildDebugScreenSvg(params: {
 		y += 8;
 	};
 
+	const stateRows = params.storedState
+		? [
+				`book: ${params.storedState.book || '(none)'}`,
+				`percent: ${params.storedState.percent || '(none)'}`,
+				`endPercent: ${params.storedState.endPercent || '(none)'}`,
+				`ts: ${params.storedState.ts || '(none)'}`,
+				`updatedAt: ${params.storedState.updatedAt || '(none)'}`,
+				`hasCachedCover: ${params.storedState.lastCoverDataUri ? 'yes' : 'no'}`,
+			]
+		: ['(no stored state)'];
+
 	const bodyRows =
 		params.bodyEntries.length > 0
 			? params.bodyEntries.map(([k, v]) => `${k}: ${v}`)
@@ -620,6 +722,7 @@ function buildDebugScreenSvg(params: {
 				? [`raw: ${params.rawBody.trim()}`]
 				: [];
 
+	renderSection('STORED STATE', stateRows);
 	renderSection('BODY CONTENT', bodyRows);
 	renderSection(
 		'QUERY PARAMS',
@@ -644,8 +747,8 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 	const view = new DataView(buffer);
 	const output = new Uint8Array(buffer, 62);
 
-	view.setUint8(0, 0x42); // 'B'
-	view.setUint8(1, 0x4d); // 'M'
+	view.setUint8(0, 0x42);
+	view.setUint8(1, 0x4d);
 	view.setUint32(2, buffer.byteLength, true);
 	view.setUint32(10, 62, true);
 	view.setUint32(14, 40, true);
@@ -706,7 +809,6 @@ async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 		fitTo: { mode: 'original' },
 		font: {
 			defaultFontFamily: 'Inter',
-			// fontBuffers: [new Uint8Array(interFont), new Uint8Array(barrioFont)],
 			fontBuffers: [
 				new Uint8Array(fonts[normalFont]),
 				new Uint8Array(fonts[titleFont]),
@@ -751,7 +853,18 @@ async function loadStoredReaderState(env: Env): Promise<StoredReaderState | null
 		const raw = await env.READER_STATE.get(STATE_KEY);
 		if (raw) {
 			try {
-				return JSON.parse(raw) as StoredReaderState;
+				const parsed = JSON.parse(raw) as Partial<StoredReaderState>;
+				return {
+					book: parsed.book ?? '',
+					percent: parsed.percent ?? '',
+					endPercent: parsed.endPercent ?? '',
+					ts: parsed.ts ?? '',
+					updatedAt: parsed.updatedAt ?? '',
+					coverBookKey: parsed.coverBookKey,
+					lastCoverDataUri: parsed.lastCoverDataUri,
+					lastRenderedKey: parsed.lastRenderedKey,
+					recentExits: Array.isArray(parsed.recentExits) ? parsed.recentExits : [],
+				};
 			} catch {
 				return null;
 			}
@@ -775,11 +888,18 @@ export default {
 		const bodyEntries: Array<[string, string]> = [];
 		const bodyMap: Record<string, string> = {};
 		let rawBody = '';
+		let jsonParseFailed = false;
 
 		if (request.method !== 'GET' && request.method !== 'HEAD') {
 			rawBody = await request.text();
 		}
-
+		console.log('[payload]`', JSON.stringify({
+			method: request.method,
+			path: url.pathname,
+			query: Object.fromEntries(url.searchParams.entries()),
+			rawBody,
+			randomId: Math.random().toString(36).slice(2, 8),
+		}));
 		if (rawBody.trim()) {
 			try {
 				const parsed = JSON.parse(rawBody);
@@ -793,6 +913,7 @@ export default {
 					bodyEntries.push(['raw', JSON.stringify(parsed)]);
 				}
 			} catch {
+				jsonParseFailed = true;
 				bodyEntries.push(['raw', rawBody.trim()]);
 			}
 		}
@@ -802,29 +923,95 @@ export default {
 		const tz = cleanTemplateValue(url.searchParams.get('tz')) || cfTimezone || 'UTC';
 		const { dateStr, timeStr } = formatPrettyDateTime(new Date(), tz);
 
-		// POST /state: stores the latest reading state (e.g. from reader.exit)
 		if (url.pathname === '/state') {
-			if (request.method !== 'POST') {
-				return new Response('Method not allowed', { status: 405, headers: { 'Cache-Control': 'no-store' } });
+			if (request.method === 'GET') {
+				const current = await loadStoredReaderState(env);
+				return new Response(JSON.stringify({ ok: true, state: current }), {
+					status: 200,
+					headers: {
+						'Cache-Control': 'no-store',
+						'Content-Type': 'application/json',
+					},
+				});
 			}
+
+			if (request.method !== 'POST') {
+				return new Response('Method not allowed', {
+					status: 405,
+					headers: { 'Cache-Control': 'no-store' },
+				});
+			}
+
+			if (jsonParseFailed) {
+				return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON body' }), {
+					status: 400,
+					headers: {
+						'Cache-Control': 'no-store',
+						'Content-Type': 'application/json',
+					},
+				});
+			}
+
 			const existing = await loadStoredReaderState(env);
 			const incomingBook = cleanTemplateValue(
-				bodyMap.book ?? bodyMap.path ?? bodyMap.file ?? bodyMap.epub ?? bodyMap.current_book ?? url.searchParams.get('book'),
+				bodyMap.book ??
+					bodyMap.path ??
+					bodyMap.file ??
+					bodyMap.epub ??
+					bodyMap.current_book ??
+					url.searchParams.get('book'),
 			);
 			const incomingPercent = cleanTemplateValue(
 				bodyMap.percent ?? bodyMap.pct ?? bodyMap.progress ?? url.searchParams.get('percent'),
 			);
 			const incomingEndPercent = cleanTemplateValue(
-				bodyMap.end_percent ?? url.searchParams.get('end_percent'),
+				bodyMap.end_percent ?? bodyMap.endPercent ?? url.searchParams.get('end_percent'),
 			);
 			const incomingTs = cleanTemplateValue(bodyMap.ts ?? bodyMap.timestamp ?? url.searchParams.get('ts'));
 
+			const prevBook = existing?.book ?? '';
+			const bookChanged = Boolean(incomingBook && incomingBook !== prevBook);
+			const nextBook = incomingBook || prevBook;
+
+			const hasIncomingPercent = incomingPercent !== '';
+			const hasIncomingEndPercent = incomingEndPercent !== '';
+
+			const resolvedPercent = hasIncomingPercent
+				? incomingPercent
+				: bookChanged
+					? ''
+					: (existing?.percent ?? '');
+			const resolvedEndPercent = hasIncomingEndPercent
+				? incomingEndPercent
+				: bookChanged
+					? ''
+					: (existing?.endPercent ?? '');
+
+			const nowIso = new Date().toISOString();
+			const history = [...(existing?.recentExits ?? [])];
+			if (incomingBook || hasIncomingPercent || hasIncomingEndPercent) {
+				history.unshift({
+					book: nextBook,
+					percent: resolvedPercent,
+					endPercent: resolvedEndPercent,
+					ts: incomingTs,
+					exitedAt: nowIso,
+				});
+				if (history.length > MAX_RECENT_EXITS) {
+					history.length = MAX_RECENT_EXITS;
+				}
+			}
+
 			const merged: StoredReaderState = {
-				book: incomingBook || existing?.book || '',
-				percent: incomingPercent || existing?.percent || '',
-				endPercent: incomingEndPercent || existing?.endPercent || '',
+				book: nextBook,
+				percent: resolvedPercent,
+				endPercent: resolvedEndPercent,
 				ts: incomingTs || existing?.ts || '',
-				updatedAt: new Date().toISOString(),
+				updatedAt: nowIso,
+				coverBookKey: existing?.coverBookKey,
+				lastCoverDataUri: existing?.lastCoverDataUri,
+				lastRenderedKey: existing?.lastRenderedKey,
+				recentExits: history,
 			};
 
 			await saveStoredReaderState(env, merged);
@@ -839,10 +1026,12 @@ export default {
 
 		if (url.pathname === '/debug.bmp') {
 			try {
+				const storedState = await loadStoredReaderState(env);
 				const svg = buildDebugScreenSvg({
 					method: request.method,
 					path: url.pathname,
 					timeStr,
+					storedState,
 					queryEntries,
 					bodyEntries,
 					rawBody,
@@ -900,12 +1089,68 @@ export default {
 			const directPercent = cleanTemplateValue(
 				bodyMap.percent ?? bodyMap.pct ?? bodyMap.progress ?? url.searchParams.get('percent'),
 			);
-			const effectivePercent = directPercent || stored?.percent || '';
-			const parsedPercent = effectivePercent !== '' ? Number(effectivePercent) : Number.NaN;
-			const percent = Number.isFinite(parsedPercent) ? parsedPercent : null;
+			const directEndPercent = cleanTemplateValue(
+				bodyMap.end_percent ?? bodyMap.endPercent ?? url.searchParams.get('end_percent'),
+			);
+			const sameAsStoredBook = Boolean(effectiveBook && stored?.book && effectiveBook === stored.book);
+
+			const effectivePercent =
+				directPercent !== ''
+					? directPercent
+					: !directBook || sameAsStoredBook
+						? (stored?.percent ?? '')
+						: '';
+			const effectiveEndPercent =
+				directEndPercent !== ''
+					? directEndPercent
+					: !directBook || sameAsStoredBook
+						? (stored?.endPercent ?? '')
+						: '';
+
+			const percent = resolveDisplayPercent(effectivePercent, effectiveEndPercent);
+
+			// [COMMENTED OUT - ENABLE WHEN DONE DEBUGGING]
+			// Return 503 so the e-reader keeps its existing /sleep.bmp when nothing changed.
+			
+			// const forceDownload = cleanTemplateValue(url.searchParams.get('force')) === '1';
+			// const currentRenderKey = `${effectiveBook}|${percent ?? 'none'}|${effectiveEndPercent || 'none'}`;
+			// if (!forceDownload && stored?.lastRenderedKey && stored.lastRenderedKey === currentRenderKey) {
+			// 	return new Response('Unchanged — skipping e-reader sleep screen download', {
+			// 		status: 503,
+			// 		headers: { 'Cache-Control': 'no-store' },
+			// 	});
+			// }
+			// console.log(url.searchParams.toString(), { effectiveBook, bookTitle, bookAuthor, percent, effectiveEndPercent });
 
 			const skipCover = cleanTemplateValue(url.searchParams.get('cover')) === '0';
-			const coverDataUri = skipCover ? null : await fetchBookCoverDataUri(bookTitle, bookAuthor);
+			const coverResult: CoverFetchResult = skipCover
+				? { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: false }
+				: await fetchBookCoverDataUri(
+						bookTitle,
+						bookAuthor,
+						stored?.coverBookKey,
+						stored?.lastCoverDataUri,
+					);
+
+			const bookKey = `${bookTitle.toLowerCase().trim()}|||${(bookAuthor || '').toLowerCase().trim()}`;
+			const nextRenderKey = `${effectiveBook}|${percent ?? 'none'}|${effectiveEndPercent || 'none'}`;
+			const shouldPersistCover =
+				Boolean(coverResult.coverDataUri) &&
+				!coverResult.fromCache &&
+				!coverResult.coverStatus &&
+				!coverResult.blackCover &&
+				(coverResult.coverDataUri?.length ?? 0) <= MAX_CACHED_COVER_CHARS;
+
+			if (stored && (shouldPersistCover || stored.lastRenderedKey !== nextRenderKey)) {
+				await saveStoredReaderState(env, {
+					...stored,
+					coverBookKey: shouldPersistCover ? bookKey : stored.coverBookKey,
+					lastCoverDataUri: shouldPersistCover
+						? (coverResult.coverDataUri ?? undefined)
+						: stored.lastCoverDataUri,
+					lastRenderedKey: nextRenderKey,
+				});
+			}
 
 			const svg = buildTestScreenSvg({
 				dateStr,
@@ -913,7 +1158,9 @@ export default {
 				bookTitle,
 				bookAuthor,
 				percent,
-				coverDataUri,
+				coverDataUri: coverResult.coverDataUri,
+				coverStatus: coverResult.coverStatus,
+				blackCover: coverResult.blackCover,
 			});
 
 			const bmp = await renderBmpFromSvg(svg);
@@ -925,9 +1172,22 @@ export default {
 			});
 		} catch (error) {
 			console.error('Test screen generation failed', error);
-			return new Response('Test screen generation failed', {
-				status: 502,
-				headers: { 'Cache-Control': 'no-store' },
+			const fallbackSvg = buildTestScreenSvg({
+				dateStr,
+				timeStr,
+				bookTitle: 'No Book Open',
+				bookAuthor: '',
+				percent: null,
+				coverDataUri: null,
+				coverStatus: null,
+				blackCover: true,
+			});
+			const bmp = await renderBmpFromSvg(fallbackSvg);
+			return new Response(bmp, {
+				headers: {
+					'Cache-Control': 'no-store',
+					'Content-Type': 'image/bmp',
+				},
 			});
 		}
 	},

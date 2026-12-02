@@ -5,7 +5,7 @@
     "file": "config.json"
   },
   "events": {
-"reader.exit": {
+    "reader.enter": {
       "request": {
         "method": "POST",
         "url": "{cfg.worker_url}state",
@@ -13,12 +13,12 @@
           "Content-Type": "application/json",
           "Authorization": "Bearer {token}"
         },
-        "body": "{\"book\":\"{event.book}\",\"percent\":\"{event.percent}\",\"end_percent\":\"{event.end_percent}\",\"ts\":\"{event.ts}\"}"
+        "body": "{\"book\":\"{event.book}\",\"ts\":\"{event.ts}\"}"
       }
     },
     "sleep.enter": {
       "download": {
-        "url": "{cfg.worker_url}{cfg.worker_file}?latitude={cfg.latitude}&longitude={cfg.longitude}&location={cfg.city}&unit={cfg.unit}&time_format={cfg.time_format}&country_code={cfg.country_code}",
+        "url": "{cfg.worker_url}{cfg.worker_file}?book={event.book}&percent={event.percent}&end_percent={event.end_percent}&ts={event.ts}",
         "dest": "/sleep.bmp"
       }
     }
