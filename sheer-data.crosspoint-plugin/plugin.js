@@ -1,231 +1,287 @@
 CrossPoint.registerPlugin(async (container, api) => {
-	const configPath = api.dir + '/config.json';
+	// const configPath = `${api.dir}/config.json`;
+	const configPath = "/plugins/sheer-data/config.json";
 	const defaultWorkerUrl = 'https://sheer-data.lawgsy.workers.dev/';
-	const defaultWorkerFile = 'testscreen.bmp';
+
+	function escapeHtml(value) {
+		return String(value).replace(/[&<>"']/g, (ch) => ({
+			'&': '&amp;',
+			'<': '&lt;',
+			'>': '&gt;',
+			'"': '&quot;',
+			"'": '&#39;',
+		}[ch]));
+	}
+
+	function b64(text) {
+		const bytes = new TextEncoder().encode(String(text));
+		let binary = '';
+		const chunkSize = 0x8000;
+		for (let i = 0; i < bytes.length; i += chunkSize) {
+			binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+		}
+		return btoa(binary);
+	}
+
+	function normalizeWorkerUrl(raw) {
+		const trimmed = String(raw || '').trim() || defaultWorkerUrl;
+		return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+	}
+
 	container.innerHTML = `
-		<h2>Sheer Data</h2>
-		<p id="weather-location-status">Loading saved location…</p>
+		<h2>${escapeHtml(api.name || 'Sheer Data')}</h2>
+		<p id="sheer-status">Loading saved configuration…</p>
+
 		<div class="setting-row">
-			<span class="setting-name">Search city</span>
-			<span class="setting-control"><input id="weather-location-query" type="search" placeholder="e.g. Copenhagen"></span>
-		</div>
-		<div class="setting-row">
-			<span class="setting-name">Results</span>
-			<span class="setting-control"><select id="weather-location-results" disabled><option value="">Search for a city first</option></select></span>
-		</div>
-		<div class="setting-row">
-			<button class="btn-small" id="weather-location-search" type="button">Search</button>
-			<button class="btn-small btn-add" id="weather-location-save" type="button" disabled>Save location</button>
-		</div>
-		<p>Choose a result, then save it. The reader uses the saved location the next time it downloads the sleep screen.</p>
-		<div class="setting-row">
-			<span class="setting-name">Time format</span>
+			<span class="setting-name">Active panel</span>
 			<span class="setting-control">
-				<select id="weather-time-format" disabled>
-					<option value="auto">Automatic (based on location)</option>
-					<option value="12h">12-hour</option>
-					<option value="24h">24-hour</option>
+				<select id="sheer-active-panel" disabled>
+					<option value="reader">Reading Progress (testscreen.bmp)</option>
+					<option value="horoscope">Daily Horoscope (horoscope.bmp)</option>
 				</select>
 			</span>
 		</div>
+
+		<h3>All Panels (Shared Settings)</h3>
 		<div class="setting-row">
-			<span class="setting-name">Temperature</span>
+			<span class="setting-name">Worker URL</span>
 			<span class="setting-control">
-				<select id="weather-temperature-unit" disabled>
-					<option value="celsius">Celsius (°C)</option>
-					<option value="fahrenheit">Fahrenheit (°F)</option>
+				<input id="sheer-worker-url" type="url" placeholder="https://sheer-data.lawgsy.workers.dev/" disabled>
+			</span>
+		</div>
+		<div class="setting-row">
+			<span class="setting-name">Timezone</span>
+			<span class="setting-control">
+				<input id="sheer-timezone" type="text" placeholder="e.g. Asia/Manila or UTC" disabled>
+			</span>
+		</div>
+		<div class="setting-row">
+			<span class="setting-name">Bayer matrix</span>
+			<span class="setting-control">
+				<select id="sheer-bayer-matrix" disabled>
+					<option value="2x2">2x2 (fine micro-pattern)</option>
+					<option value="4x4">4x4 (balanced)</option>
+					<option value="8x8">8x8 (smooth shading)</option>
 				</select>
 			</span>
 		</div>
-		<p>Weather data from <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> and its weather-model providers. Adapted for this sleep screen. Licensed under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>.</p>
+
+		<div id="sheer-reader-panel">
+			<h3>Reading Progress Settings</h3>
+			<div class="setting-row">
+				<span class="setting-name">Book cover</span>
+				<span class="setting-control">
+					<select id="sheer-show-cover" disabled>
+						<option value="true">Show cover (OpenLibrary)</option>
+						<option value="false">No cover (clean screen)</option>
+					</select>
+				</span>
+			</div>
+			<p>Uses your latest reading state and renders <code>testscreen.bmp</code> when Reading Progress is active.</p>
+		</div>
+
+		<div id="sheer-horoscope-panel" style="display:none;">
+			<h3>Horoscope Settings</h3>
+			<div class="setting-row">
+				<span class="setting-name">Date of birth</span>
+				<span class="setting-control">
+					<input id="sheer-birth-date" type="date" disabled>
+				</span>
+			</div>
+			<div class="setting-row">
+				<span class="setting-name">Header label</span>
+				<span class="setting-control">
+					<input id="sheer-personal-header" type="text" placeholder="Personal Horoscope" disabled>
+				</span>
+			</div>
+			<div class="setting-row">
+				<span class="setting-name">Sign &amp; dates</span>
+				<span class="setting-control">
+					<select id="sheer-show-sign-dates" disabled>
+						<option value="true">Show element &amp; dates</option>
+						<option value="false">Show element only</option>
+					</select>
+				</span>
+			</div>
+			<p>Uses your birth date to pick a zodiac sign and renders <code>horoscope.bmp</code> when Daily Horoscope is active.</p>
+		</div>
+
+		<div class="setting-row">
+			<button class="btn-small btn-add" id="sheer-save" type="button" disabled>Save settings</button>
+			<button class="btn-small" id="sheer-sync-sleep" type="button" disabled>Save &amp; download /sleep.bmp</button>
+		</div>
 	`;
 
-	const status = container.querySelector('#weather-location-status');
-	const query = container.querySelector('#weather-location-query');
-	const results = container.querySelector('#weather-location-results');
-	const searchButton = container.querySelector('#weather-location-search');
-	const saveButton = container.querySelector('#weather-location-save');
-	const temperatureUnit = container.querySelector('#weather-temperature-unit');
-	const timeFormat = container.querySelector('#weather-time-format');
-	let selectedPlace = null;
+	const statusEl = document.getElementById('sheer-status');
+	const activePanelEl = document.getElementById('sheer-active-panel');
+	const workerUrlEl = document.getElementById('sheer-worker-url');
+	const timezoneEl = document.getElementById('sheer-timezone');
+	const bayerMatrixEl = document.getElementById('sheer-bayer-matrix');
+	const readerPanelEl = document.getElementById('sheer-reader-panel');
+	const horoscopePanelEl = document.getElementById('sheer-horoscope-panel');
+	const showCoverEl = document.getElementById('sheer-show-cover');
+	const birthDateEl = document.getElementById('sheer-birth-date');
+	const personalHeaderEl = document.getElementById('sheer-personal-header');
+	const showSignDatesEl = document.getElementById('sheer-show-sign-dates');
+	const saveBtn = document.getElementById('sheer-save');
+	const syncSleepBtn = document.getElementById('sheer-sync-sleep');
+
 	let savedConfig = {};
 
 	function setStatus(message) {
-		status.textContent = message;
+		statusEl.textContent = String(message);
 	}
 
-	function decodeLocation(value) {
-		try {
-			return decodeURIComponent(value || '');
-		} catch {
-			return value || '';
-		}
+	function applyPanelVisibility(panel) {
+		const isHoroscope = panel === 'horoscope';
+		readerPanelEl.style.display = isHoroscope ? 'none' : '';
+		horoscopePanelEl.style.display = isHoroscope ? '' : 'none';
 	}
 
 	async function loadConfig() {
 		try {
-			const response = await fetch('/download?path=' + encodeURIComponent(configPath));
-			if (!response.ok) return null;
+			const response = await fetch(`/download?path=${encodeURIComponent(configPath)}`);
+			if (!response.ok) return {};
 			return await response.json();
 		} catch {
-			return null;
+			return {};
 		}
 	}
 
-	searchButton.addEventListener('click', async () => {
-		const searchTerm = query.value.trim();
-		if (searchTerm.length < 2) {
-			setStatus('Enter at least two characters to search.');
-			return;
+	async function persistConfig(nextConfig) {
+		if (typeof api.writeFile === 'function') {
+			await api.writeFile(configPath, b64(JSON.stringify(nextConfig, null, 2)));
 		}
+		savedConfig = nextConfig;
+	}
 
-		searchButton.disabled = true;
-		saveButton.disabled = true;
-		selectedPlace = null;
-		results.disabled = true;
-		results.replaceChildren(new Option('Searching…', ''));
-		setStatus('Searching Open-Meteo cities…');
+	async function syncWorkerPanelState(cfg) {
+		if (typeof api.relay !== 'function') return;
+		const workerBase = normalizeWorkerUrl(cfg.worker_url).replace(/\/+$/, '');
+		await api.relay(
+			'POST',
+			`${workerBase}/panel`,
+			{ 'Content-Type': 'application/json' },
+			JSON.stringify({
+				activePanel: cfg.active_panel === 'horoscope' ? 'horoscope' : 'reader',
+				global: {
+					timezone: cfg.timezone || 'UTC',
+					bayerMatrix: cfg.bayer_matrix || '4x4',
+				},
+				reader: {
+					showCover: cfg.show_cover !== false,
+				},
+				horoscope: {
+					birthDate: cfg.birth_date || '',
+					personalHeader: cfg.personal_header || 'Personal Horoscope',
+					showSignDates: cfg.show_sign_dates !== false,
+				},
+			}),
+		);
+	}
 
+	async function downloadActiveBmp(cfg) {
+		if (typeof api.fetchToSd !== 'function') {
+			throw new Error('api.fetchToSd is unavailable');
+		}
+		const workerBase = normalizeWorkerUrl(cfg.worker_url).replace(/\/+$/, '');
+		const endpoint = cfg.active_panel === 'horoscope' ? '/horoscope.bmp?force=1' : '/testscreen.bmp?force=1';
+		await api.fetchToSd(`${workerBase}${endpoint}`, '/sleep.bmp', {});
+	}
+
+	function collectConfig() {
+		const nextPanel = activePanelEl.value === 'horoscope' ? 'horoscope' : 'reader';
+		return {
+			...savedConfig,
+			worker_url: normalizeWorkerUrl(workerUrlEl.value),
+			worker_file: nextPanel === 'horoscope' ? 'horoscope.bmp' : 'testscreen.bmp',
+			active_panel: nextPanel,
+			timezone: String(timezoneEl.value || '').trim() || 'UTC',
+			bayer_matrix: ['2x2', '4x4', '8x8'].includes(bayerMatrixEl.value) ? bayerMatrixEl.value : '4x4',
+			show_cover: showCoverEl.value !== 'false',
+			birth_date: String(birthDateEl.value || '').trim(),
+			personal_header: String(personalHeaderEl.value || '').trim() || 'Personal Horoscope',
+			show_sign_dates: showSignDatesEl.value !== 'false',
+		};
+	}
+
+	async function handleSave(downloadBmp) {
+		saveBtn.disabled = true;
+		syncSleepBtn.disabled = true;
+		setStatus('Saving panel settings…');
 		try {
-			const url = new URL('https://geocoding-api.open-meteo.com/v1/search');
-			url.searchParams.set('name', searchTerm);
-			url.searchParams.set('count', '10');
-			url.searchParams.set('language', 'en');
-			url.searchParams.set('format', 'json');
-			const response = await api.relay('GET', url.toString(), { Accept: 'application/json' }, '');
-			if (response.status < 200 || response.status >= 300) {
-				throw new Error('City search returned HTTP ' + response.status);
+			const nextConfig = collectConfig();
+			await persistConfig(nextConfig);
+			await syncWorkerPanelState(nextConfig);
+			if (downloadBmp) {
+				setStatus('Downloading active panel to /sleep.bmp…');
+				await downloadActiveBmp(nextConfig);
+				setStatus(`Saved and updated /sleep.bmp (${nextConfig.active_panel}).`);
+			} else {
+				setStatus(`Saved ${nextConfig.active_panel} panel settings.`);
 			}
-			const data = JSON.parse(response.body || '{}');
-			const places = Array.isArray(data.results) ? data.results : [];
-			results.replaceChildren();
-			if (!places.length) {
-				results.add(new Option('No cities found', ''));
-				setStatus('No matching cities found. Try another spelling.');
-				return;
-			}
-
-			results.add(new Option('Select a city…', ''));
-			for (const place of places) {
-				if (!Number.isFinite(place.latitude) || !Number.isFinite(place.longitude)) continue;
-				const details = [place.admin1, place.country].filter(Boolean).join(', ');
-				const label = details ? place.name + ' — ' + details : place.name;
-				const option = new Option(label, String(places.indexOf(place)));
-				results.add(option);
-			}
-			results.disabled = false;
-			results._weatherPlaces = places;
-			setStatus('Select the matching city from the results.');
 		} catch (error) {
-			results.replaceChildren(new Option('Search failed', ''));
-			setStatus('Could not search for cities: ' + error.message);
+			setStatus(`Could not save panel settings: ${error && error.message ? error.message : String(error)}`);
 		} finally {
-			searchButton.disabled = false;
-		}
-	});
-
-	results.addEventListener('change', () => {
-		const places = results._weatherPlaces || [];
-		selectedPlace = results.value === '' ? null : places[Number(results.value)] || null;
-		saveButton.disabled = !selectedPlace;
-	});
-
-	query.addEventListener('keydown', (event) => {
-		if (event.key === 'Enter') searchButton.click();
-	});
-
-	saveButton.addEventListener('click', async () => {
-		if (!selectedPlace) return;
-		saveButton.disabled = true;
-		setStatus('Saving location…');
-		try {
-			const config = {
-				...savedConfig,
-				// device.json template substitutions use string-valued config entries.
-				latitude: String(selectedPlace.latitude),
-				longitude: String(selectedPlace.longitude),
-				// Event URL templates do not escape query delimiters, so store the label URI-encoded.
-				city: encodeURIComponent(selectedPlace.name),
-				country_code: selectedPlace.country_code || savedConfig.country_code || 'GB',
-			};
-			await api.writeFile(configPath, btoa(JSON.stringify(config)));
-			savedConfig = config;
-			setStatus('Saved ' + selectedPlace.name + '. It will appear after the next sleep-screen download.');
-		} catch (error) {
-			setStatus('Could not save the location: ' + error.message);
-			saveButton.disabled = false;
-		}
-	});
-
-	temperatureUnit.addEventListener('change', async () => {
-		const previousUnit = savedConfig.unit === 'fahrenheit' ? 'fahrenheit' : 'celsius';
-		const config = {
-			latitude: String(savedConfig.latitude ?? 52.52),
-			longitude: String(savedConfig.longitude ?? 13.405),
-			city: savedConfig.city || 'Berlin',
-			...savedConfig,
-			unit: temperatureUnit.value,
-		};
-		try {
-			await api.writeFile(configPath, btoa(JSON.stringify(config)));
-			savedConfig = config;
-			const locationName = decodeLocation(savedConfig.city || 'Berlin');
-			setStatus('Temperature unit saved for ' + locationName + '. It will appear after the next sleep-screen download.');
-		} catch (error) {
-			temperatureUnit.value = previousUnit;
-			setStatus('Could not save the temperature unit: ' + error.message);
-		}
-	});
-
-	timeFormat.addEventListener('change', async () => {
-		const previousFormat = ['auto', '12h', '24h'].includes(savedConfig.time_format) ? savedConfig.time_format : 'auto';
-		const config = {
-			...savedConfig,
-			time_format: timeFormat.value,
-		};
-		try {
-			await api.writeFile(configPath, btoa(JSON.stringify(config)));
-			savedConfig = config;
-			setStatus('Time format saved. It will appear after the next sleep-screen download.');
-		} catch (error) {
-			timeFormat.value = previousFormat;
-			setStatus('Could not save the time format: ' + error.message);
-		}
-	});
-
-	const saved = await loadConfig();
-	savedConfig = saved || {};
-	let configMigrationFailed = false;
-	let configChanged = false;
-	if (typeof savedConfig.city !== 'string' && typeof savedConfig.location === 'string') {
-		savedConfig.city = savedConfig.location;
-		configChanged = true;
-	}
-	if (Object.prototype.hasOwnProperty.call(savedConfig, 'location')) {
-		delete savedConfig.location;
-		configChanged = true;
-	}
-	if (typeof savedConfig.worker_url !== 'string' || !savedConfig.worker_url.trim()) {
-		savedConfig.worker_url = defaultWorkerUrl
-		savedConfig.worker_file = defaultWorkerFile;
-		configChanged = true;
-	}
-	if (configChanged) {
-		try {
-			await api.writeFile(configPath, btoa(JSON.stringify(savedConfig)));
-		} catch {
-			configMigrationFailed = true;
+			saveBtn.disabled = false;
+			syncSleepBtn.disabled = false;
 		}
 	}
-	temperatureUnit.value = savedConfig.unit === 'fahrenheit' ? 'fahrenheit' : 'celsius';
-	temperatureUnit.disabled = false;
-	timeFormat.value = ['12h', '24h'].includes(savedConfig.time_format) ? savedConfig.time_format : 'auto';
-	timeFormat.disabled = false;
-	if (configMigrationFailed) {
-		setStatus('Could not update config.json on the SD card. Your saved city may not be used until the config is updated.');
-	} else if (saved && Number.isFinite(Number(saved.latitude)) && Number.isFinite(Number(saved.longitude))) {
-		setStatus('Current location: ' + decodeLocation(savedConfig.city || 'Berlin') + '. Search below to change it.');
-	} else {
-		setStatus('Using Berlin until you choose another location.');
+
+	if (typeof api.registerAction === 'function') {
+		api.registerAction('selectReaderPanel', async () => {
+			activePanelEl.value = 'reader';
+			applyPanelVisibility('reader');
+			await handleSave(true);
+		});
+		api.registerAction('selectHoroscopePanel', async () => {
+			activePanelEl.value = 'horoscope';
+			applyPanelVisibility('horoscope');
+			await handleSave(true);
+		});
 	}
+
+	activePanelEl.addEventListener('change', () => {
+		applyPanelVisibility(activePanelEl.value);
+	});
+	saveBtn.addEventListener('click', () => handleSave(false));
+	syncSleepBtn.addEventListener('click', () => handleSave(true));
+
+	const loaded = await loadConfig();
+	savedConfig = loaded && typeof loaded === 'object' ? loaded : {};
+
+	const initialPanel =
+		savedConfig.active_panel === 'horoscope' || savedConfig.worker_file === 'horoscope.bmp'
+			? 'horoscope'
+			: 'reader';
+
+	activePanelEl.value = initialPanel;
+	workerUrlEl.value = normalizeWorkerUrl(savedConfig.worker_url);
+	timezoneEl.value = savedConfig.timezone || 'UTC';
+	bayerMatrixEl.value = ['2x2', '4x4', '8x8'].includes(savedConfig.bayer_matrix)
+		? savedConfig.bayer_matrix
+		: '4x4';
+	showCoverEl.value = savedConfig.show_cover === false ? 'false' : 'true';
+	birthDateEl.value = savedConfig.birth_date || '';
+	personalHeaderEl.value = savedConfig.personal_header || 'Personal Horoscope';
+	showSignDatesEl.value = savedConfig.show_sign_dates === false ? 'false' : 'true';
+
+	applyPanelVisibility(initialPanel);
+
+	for (const el of [
+		activePanelEl,
+		workerUrlEl,
+		timezoneEl,
+		bayerMatrixEl,
+		showCoverEl,
+		birthDateEl,
+		personalHeaderEl,
+		showSignDatesEl,
+		saveBtn,
+		syncSleepBtn,
+	]) {
+		el.disabled = false;
+	}
+
+	setStatus(`Active panel: ${initialPanel === 'horoscope' ? 'Daily Horoscope' : 'Reading Progress'}.`);
 });

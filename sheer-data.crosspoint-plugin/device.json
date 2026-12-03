@@ -1,20 +1,33 @@
 {
   "title": "Sheer Data",
   "description": "A CrossPoint plugin that sheerly displays data on the screen.",
+  "author": "Lawgsy",
+  "version": "0.1.0",
   "config": {
     "file": "config.json"
   },
+  "browse": {
+    "url": "{cfg.worker_url}panels.json",
+    "items": "items",
+    "fields": {
+      "id": "id",
+      "title": "title",
+      "subtitle": "subtitle",
+      "url": "url"
+    }
+  },
+  "download": {
+    "url": "{cfg.worker_url}select-panel?panel={id}",
+    "filename": "/sleep.bmp"
+  },
   "events": {
-    "reader.enter": {
+    "reader.session": {
       "request": {
         "method": "POST",
         "url": "{cfg.worker_url}state",
-        "headers": {
-          "Content-Type": "application/json",
-          "Authorization": "Bearer {token}"
-        },
-        "body": "{\"book\":\"{event.book}\",\"ts\":\"{event.ts}\"}"
-      }
+        "body": "{\"id\":\"{event.id}\",\"ts\":\"{event.ts}\",\"book\":\"{event.book}\"}"
+      },
+      "connect": true
     },
     "sleep.enter": {
       "download": {

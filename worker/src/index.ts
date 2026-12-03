@@ -15,6 +15,9 @@ const normalFont = 'Inter';
 const titleFont = 'Abril Fatface';
 const authorFont = 'Berkshire Swash';
 
+type PanelId = 'reader' | 'horoscope';
+type BayerPreset = '2x2' | '4x4' | '8x8';
+
 interface Env {
 	READER_STATE?: KVNamespace;
 }
@@ -27,6 +30,29 @@ interface ExitRecord {
 	exitedAt: string;
 }
 
+interface HoroscopeCache {
+	cacheKey: string;
+	readingDate: string;
+	sign: string;
+	horoscope: string;
+	fetchedAt: string;
+}
+
+interface GlobalSettings {
+	timezone: string;
+	bayerMatrix: BayerPreset;
+}
+
+interface ReaderSettings {
+	showCover: boolean;
+}
+
+interface HoroscopeSettings {
+	birthDate: string;
+	personalHeader: string;
+	showSignDates: boolean;
+}
+
 interface StoredReaderState {
 	book: string;
 	percent: string;
@@ -37,6 +63,18 @@ interface StoredReaderState {
 	lastCoverDataUri?: string;
 	lastRenderedKey?: string;
 	recentExits: ExitRecord[];
+	activePanel?: PanelId;
+	global?: Partial<GlobalSettings>;
+	reader?: Partial<ReaderSettings>;
+	horoscope?: Partial<HoroscopeSettings>;
+	horoscopeCache?: HoroscopeCache;
+}
+
+interface ResolvedPanelConfig {
+	activePanel: PanelId;
+	global: GlobalSettings;
+	reader: ReaderSettings;
+	horoscope: HoroscopeSettings;
 }
 
 const WIDTH = 480;
@@ -46,7 +84,24 @@ const STATE_KEY = 'latest_reader_state';
 const MAX_RECENT_EXITS = 5;
 const COVER_TIMEOUT_MS1 = 5000;
 const COVER_TIMEOUT_MS2 = 10000;
+const HOROSCOPE_TIMEOUT_MS = 6000;
 const MAX_CACHED_COVER_CHARS = 1_500_000;
+
+const DEFAULT_PANEL_CONFIG: ResolvedPanelConfig = {
+	activePanel: 'reader',
+	global: {
+		timezone: 'UTC',
+		bayerMatrix: '4x4',
+	},
+	reader: {
+		showCover: true,
+	},
+	horoscope: {
+		birthDate: '',
+		personalHeader: 'Personal Horoscope',
+		showSignDates: true,
+	},
+};
 
 const fontBuffers = [
 	new Uint8Array(fonts[normalFont]),
@@ -79,6 +134,12 @@ const BAYER_8X8 = [
 	[62, 190, 30, 158, 54, 182, 22, 150],
 	[254, 126, 222, 94, 246, 118, 214, 86],
 ];
+
+function getBayerConfig(preset: BayerPreset | undefined): { matrix: number[][]; mask: number; key: BayerPreset } {
+	if (preset === '2x2') return { matrix: BAYER_2X2, mask: 1, key: '2x2' };
+	if (preset === '8x8') return { matrix: BAYER_8X8, mask: 7, key: '8x8' };
+	return { matrix: BAYER_4X4, mask: 3, key: '4x4' };
+}
 
 let wasmReady: Promise<void> | undefined;
 let memoryStateFallback: StoredReaderState | null = null;
@@ -140,7 +201,7 @@ function getOrdinalSuffix(day: number): string {
 	}
 }
 
-function formatPrettyDateTime(date: Date, timeZone: string): { dateStr: string; timeStr: string } {
+function formatPrettyDateTime(date: Date, timeZone: string): { dateStr: string; timeStr: string; localIsoDate: string } {
 	let tz = timeZone;
 	try {
 		new Intl.DateTimeFormat('en-US', { timeZone: tz });
@@ -168,10 +229,251 @@ function formatPrettyDateTime(date: Date, timeZone: string): { dateStr: string; 
 		hour12: true,
 	}).format(date);
 
+	const ymdParts = new Intl.DateTimeFormat('en-CA', {
+		timeZone: tz,
+		year: 'numeric',
+		month: '2-digit',
+		day: '2-digit',
+	}).formatToParts(date);
+	const y = ymdParts.find((p) => p.type === 'year')?.value ?? '1970';
+	const m = ymdParts.find((p) => p.type === 'month')?.value ?? '01';
+	const d = ymdParts.find((p) => p.type === 'day')?.value ?? '01';
+
 	return {
 		dateStr: `${weekday}, ${month} ${dayNum}${getOrdinalSuffix(dayNum)}, ${year}`,
 		timeStr: `Updated ${timeStr}`,
+		localIsoDate: `${y}-${m}-${d}`,
 	};
+}
+
+function resolvePanelConfig(stored: StoredReaderState | null, cfTimezone?: string): ResolvedPanelConfig {
+	const activePanel: PanelId =
+		stored?.activePanel === 'horoscope' || stored?.activePanel === 'reader'
+			? stored.activePanel
+			: DEFAULT_PANEL_CONFIG.activePanel;
+
+	const rawMatrix = stored?.global?.bayerMatrix;
+	const bayerMatrix: BayerPreset =
+		rawMatrix === '2x2' || rawMatrix === '4x4' || rawMatrix === '8x8'
+			? rawMatrix
+			: DEFAULT_PANEL_CONFIG.global.bayerMatrix;
+
+	const timezone =
+		cleanTemplateValue(stored?.global?.timezone) || cfTimezone || DEFAULT_PANEL_CONFIG.global.timezone;
+
+	return {
+		activePanel,
+		global: {
+			timezone,
+			bayerMatrix,
+		},
+		reader: {
+			showCover:
+				typeof stored?.reader?.showCover === 'boolean'
+					? stored.reader.showCover
+					: DEFAULT_PANEL_CONFIG.reader.showCover,
+		},
+		horoscope: {
+			birthDate: cleanTemplateValue(stored?.horoscope?.birthDate) || DEFAULT_PANEL_CONFIG.horoscope.birthDate,
+			personalHeader:
+				cleanTemplateValue(stored?.horoscope?.personalHeader) || DEFAULT_PANEL_CONFIG.horoscope.personalHeader,
+			showSignDates:
+				typeof stored?.horoscope?.showSignDates === 'boolean'
+					? stored.horoscope.showSignDates
+					: DEFAULT_PANEL_CONFIG.horoscope.showSignDates,
+		},
+	};
+}
+
+function getZodiacFromBirthDate(birthDateStr: string): {
+	sign: string;
+	dates: string;
+	element: string;
+	valid: boolean;
+} {
+	const match = birthDateStr.trim().match(/^(?:\d{4}-)?(\d{1,2})-(\d{1,2})$/);
+	if (!match) {
+		return { sign: 'Aries', dates: 'Mar 21 - Apr 19', element: 'Fire', valid: false };
+	}
+	const month = Number(match[1]);
+	const day = Number(match[2]);
+	if (month < 1 || month > 12 || day < 1 || day > 31) {
+		return { sign: 'Aries', dates: 'Mar 21 - Apr 19', element: 'Fire', valid: false };
+	}
+	const mmdd = month * 100 + day;
+
+	if (mmdd >= 321 && mmdd <= 419) return { sign: 'Aries', dates: 'Mar 21 - Apr 19', element: 'Fire', valid: true };
+	if (mmdd >= 420 && mmdd <= 520) return { sign: 'Taurus', dates: 'Apr 20 - May 20', element: 'Earth', valid: true };
+	if (mmdd >= 521 && mmdd <= 620) return { sign: 'Gemini', dates: 'May 21 - Jun 20', element: 'Air', valid: true };
+	if (mmdd >= 621 && mmdd <= 722) return { sign: 'Cancer', dates: 'Jun 21 - Jul 22', element: 'Water', valid: true };
+	if (mmdd >= 723 && mmdd <= 822) return { sign: 'Leo', dates: 'Jul 23 - Aug 22', element: 'Fire', valid: true };
+	if (mmdd >= 823 && mmdd <= 922) return { sign: 'Virgo', dates: 'Aug 23 - Sep 22', element: 'Earth', valid: true };
+	if (mmdd >= 923 && mmdd <= 1022) return { sign: 'Libra', dates: 'Sep 23 - Oct 22', element: 'Air', valid: true };
+	if (mmdd >= 1023 && mmdd <= 1121) return { sign: 'Scorpio', dates: 'Oct 23 - Nov 21', element: 'Water', valid: true };
+	if (mmdd >= 1122 && mmdd <= 1221)
+		return { sign: 'Sagittarius', dates: 'Nov 22 - Dec 21', element: 'Fire', valid: true };
+	if (mmdd >= 1222 || mmdd <= 119)
+		return { sign: 'Capricorn', dates: 'Dec 22 - Jan 19', element: 'Earth', valid: true };
+	if (mmdd >= 120 && mmdd <= 218)
+		return { sign: 'Aquarius', dates: 'Jan 20 - Feb 18', element: 'Air', valid: true };
+	return { sign: 'Pisces', dates: 'Feb 19 - Mar 20', element: 'Water', valid: true };
+}
+
+function getZodiacIconSvg(sign: string, x: number, y: number, size: number, strokeColor: string): string {
+	const glyphs: Record<string, string> = {
+		Aries: `<path d="M12 7.5a4.5 4.5 0 1 1 5 4.5"/><path d="M7 12a4.5 4.5 0 1 1 5-4.5V21"/>`,
+		Taurus: `<circle cx="12" cy="15" r="6"/><path d="M18 3A6 6 0 0 1 6 3"/>`,
+		Gemini: `<path d="M6 4h12"/><path d="M6 20h12"/><path d="M9 4v16"/><path d="M15 4v16"/>`,
+		Cancer: `<circle cx="7" cy="9" r="3"/><circle cx="17" cy="15" r="3"/><path d="M10 7h7a4 4 0 0 1 4 4"/><path d="M14 17H7a4 4 0 0 1-4-4"/>`,
+		Leo: `<circle cx="7" cy="16" r="3"/><path d="M10 16c0-5 2-11 7-11a4 4 0 0 1 0 8c-2 0-3 2-3 5a3 3 0 0 0 6 0"/>`,
+		Virgo: `<path d="M5 5v12"/><path d="M5 9a4 4 0 0 1 7 2v6"/><path d="M12 11a4 4 0 0 1 7 2v6c0 2-2 3-4 2"/>`,
+		Libra: `<path d="M4 17h16"/><path d="M6 13h12a6 6 0 1 0-12 0Z"/>`,
+		Scorpio: `<path d="M4 5v12"/><path d="M4 9a4 4 0 0 1 7 2v6"/><path d="M11 11a4 4 0 0 1 7 2v6l3-3"/><path d="M18 19l-3 3"/>`,
+		Sagittarius: `<path d="M5 19 19 5"/><path d="M12 5h7v7"/>`,
+		Capricorn: `<path d="M4 6l5 11 4-8v9a3 3 0 0 0 6 0v-3a3 3 0 1 0-3 3"/>`,
+		Aquarius: `<path d="M3 9l4-3 4 3 4-3 4 3 2-2"/><path d="M3 16l4-3 4 3 4-3 4 3 2-2"/>`,
+		Pisces: `<path d="M6 4a16 16 0 0 0 0 16"/><path d="M18 4a16 16 0 0 1 0 16"/><path d="M4 12h16"/>`,
+	};
+	const inner = glyphs[sign] ?? glyphs.Aries;
+	return `<g transform="translate(${x}, ${y}) scale(${size / 24})" fill="none" stroke="${strokeColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${inner}</g>`;
+}
+
+async function fetchDailyHoroscope(
+	sign: string,
+	localIsoDate: string,
+	cached: HoroscopeCache | undefined,
+	forceRefresh: boolean,
+): Promise<{ readingDate: string; horoscope: string; fromCache: boolean }> {
+	const cacheKey = `${sign.toLowerCase()}|||${localIsoDate}`;
+	if (!forceRefresh && cached && cached.cacheKey === cacheKey && cached.horoscope) {
+		console.log('[horoscope] cache hit', { cacheKey });
+		return { readingDate: cached.readingDate || localIsoDate, horoscope: cached.horoscope, fromCache: true };
+	}
+
+	const startMs = Date.now();
+	try {
+		const apiUrl = new URL('https://freehoroscopeapi.com/api/v1/get-horoscope/daily');
+		apiUrl.searchParams.set('sign', sign.toLowerCase());
+		console.log('[horoscope] fetch start', { sign, localIsoDate });
+
+		const res = await fetchWithTimeout(
+			apiUrl,
+			{ headers: { Accept: 'application/json' } },
+			HOROSCOPE_TIMEOUT_MS,
+		);
+		const elapsedMs = Date.now() - startMs;
+		if (!res.ok) {
+			console.warn('[horoscope] api non-ok', { sign, status: res.status, elapsedMs });
+			return {
+				readingDate: localIsoDate,
+				horoscope:
+					'Steady rhythms serve you well today. Give your attention to one clear priority at a time, and save unhurried quiet for the evening.',
+				fromCache: false,
+			};
+		}
+
+		const payload = (await res.json()) as {
+			data?: { date?: string; horoscope?: string };
+		};
+		const text = payload.data?.horoscope?.trim();
+		console.log('[horoscope] fetch done', { sign, elapsedMs, hasText: Boolean(text) });
+		return {
+			readingDate: payload.data?.date || localIsoDate,
+			horoscope:
+				text ||
+				'Steady rhythms serve you well today. Give your attention to one clear priority at a time, and save unhurried quiet for the evening.',
+			fromCache: false,
+		};
+	} catch (error) {
+		console.warn('[horoscope] fetch threw error', {
+			sign,
+			elapsedMs: Date.now() - startMs,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return {
+			readingDate: localIsoDate,
+			horoscope:
+				'A calm pace helps today unfold smoothly. Keep commitments light, notice small details around you, and rest early when the day winds down.',
+			fromCache: false,
+		};
+	}
+}
+
+function buildHoroscopeScreenSvg(params: {
+	dateStr: string;
+	timeStr: string;
+	personalHeader: string;
+	birthDate: string;
+	sign: string;
+	zodiacDates: string;
+	element: string;
+	showSignDates: boolean;
+	readingDate: string;
+	horoscopeText: string;
+}): string {
+	const margin = 32;
+	const footerLineY = 738;
+	const footerTextY = 766;
+
+	const headerLabel = params.personalHeader.trim() || 'Personal Horoscope';
+	const subtitleText = params.showSignDates
+		? `${params.element} · ${params.zodiacDates}`
+		: `${params.element} Sign`;
+
+	const normalizedText = params.horoscopeText.replace(/\s+/g, ' ').trim();
+	const sentences = normalizedText.match(/[^.!?]+[.!?]+(?:\s|$)|[^.!?]+$/g) ?? [normalizedText];
+	const midIdx = sentences.length > 2 ? Math.ceil(sentences.length / 2) : sentences.length;
+	const paragraph1 = sentences.slice(0, midIdx).join(' ').trim();
+	const paragraph2 = sentences.slice(midIdx).join(' ').trim();
+
+	const p1Lines = wrapText(paragraph1, 42, 7);
+	const p2Lines = paragraph2 ? wrapText(paragraph2, 42, 7) : [];
+
+	const parts: string[] = [
+		`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">`,
+		`<rect width="${WIDTH}" height="${HEIGHT}" fill="#ffffff"/>`,
+		`<text x="${margin}" y="42" font-family="${normalFont}" font-size="13" font-weight="700" letter-spacing="1.1" fill="#000000">${escapeXml(headerLabel.toUpperCase())}</text>`,
+		`<text x="${WIDTH - margin}" y="42" text-anchor="end" font-family="${normalFont}" font-size="13" font-weight="500" fill="#000000">${escapeXml(params.readingDate)}</text>`,
+		getZodiacIconSvg(params.sign, margin, 68, 68, '#000000'),
+		`<text x="${margin + 86}" y="108" font-family="${titleFont}" font-size="44" font-weight="400" fill="#000000">${escapeXml(params.sign)}</text>`,
+		`<text x="${margin + 86}" y="136" font-family="${authorFont}" font-size="18" font-weight="600" fill="#000000">${escapeXml(subtitleText)}</text>`,
+		`<line x1="${margin}" y1="162" x2="${WIDTH - margin}" y2="162" stroke="#000000" stroke-width="1.5"/>`,
+		`<text x="${margin}" y="194" font-family="${normalFont}" font-size="12" font-weight="700" letter-spacing="1.0" fill="#000000">DAILY READING</text>`,
+	];
+
+	let y = 228;
+	const lineHeight = 30;
+	for (const line of p1Lines) {
+		if (y > footerLineY - 36) break;
+		parts.push(
+			`<text x="${margin}" y="${y}" font-family="${normalFont}" font-size="20" font-weight="400" fill="#000000">${escapeXml(line)}</text>`,
+		);
+		y += lineHeight;
+	}
+
+	if (p2Lines.length > 0 && y + 20 < footerLineY - 24) {
+		y += 14;
+		for (const line of p2Lines) {
+			if (y > footerLineY - 28) break;
+			parts.push(
+				`<text x="${margin}" y="${y}" font-family="${normalFont}" font-size="20" font-weight="400" fill="#000000">${escapeXml(line)}</text>`,
+			);
+			y += lineHeight;
+		}
+	}
+
+	const noteText = params.birthDate ? `Born ${params.birthDate}` : 'Set birth date in WebUI';
+	parts.push(
+		`<text x="${margin}" y="${footerLineY - 14}" font-family="${normalFont}" font-size="12" font-weight="500" fill="#000000">${escapeXml(noteText)}</text>`,
+		`<rect x="${WIDTH - margin - 64}" y="${footerLineY - 28}" width="64" height="20" fill="#000000"/>`,
+		`<text x="${WIDTH - margin - 32}" y="${footerLineY - 14}" text-anchor="middle" font-family="${normalFont}" font-size="11" font-weight="700" fill="#ffffff">${escapeXml(params.sign.toUpperCase())}</text>`,
+		`<line x1="${margin}" y1="${footerLineY}" x2="${WIDTH - margin}" y2="${footerLineY}" stroke="#000000" stroke-width="1.5"/>`,
+		`<text x="${margin}" y="${footerTextY}" font-family="${normalFont}" font-size="14" font-weight="700" fill="#000000">${escapeXml(params.dateStr)}</text>`,
+		`<text x="${WIDTH - margin}" y="${footerTextY}" text-anchor="end" font-family="${normalFont}" font-size="13" font-weight="500" fill="#000000">${escapeXml(params.timeStr)}</text>`,
+		`</svg>`,
+	);
+
+	return parts.join('');
 }
 
 const JUNK_FOLDERS = new Set([
@@ -778,10 +1080,10 @@ function buildDebugScreenSvg(params: {
 
 	const stateRows = params.storedState
 		? [
+				`activePanel: ${params.storedState.activePanel || 'reader'}`,
 				`book: ${params.storedState.book || '(none)'}`,
 				`percent: ${params.storedState.percent || '(none)'}`,
-				`endPercent: ${params.storedState.endPercent || '(none)'}`,
-				`ts: ${params.storedState.ts || '(none)'}`,
+				`birthDate: ${params.storedState.horoscope?.birthDate || '(none)'}`,
 				`updatedAt: ${params.storedState.updatedAt || '(none)'}`,
 				`hasCachedCover: ${params.storedState.lastCoverDataUri ? 'yes' : 'no'}`,
 			]
@@ -809,7 +1111,12 @@ function buildDebugScreenSvg(params: {
 	return svgParts.join('');
 }
 
-function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuffer {
+function createBmp(
+	pixels: Uint8Array,
+	width: number,
+	height: number,
+	bayerPreset?: BayerPreset,
+): ArrayBuffer {
 	if (width !== WIDTH || height !== HEIGHT || pixels.length !== width * height * 4) {
 		throw new Error(`Unexpected rendered image size: ${width}x${height}`);
 	}
@@ -840,9 +1147,7 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 	view.setUint8(61, 0);
 	output.fill(0xff);
 
-	// === BAYER DITHERING START (active: 4x4 Bayer matrix; swap matrix & mask to test 2x2 or 8x8) ===
-	const matrix = BAYER_4X4;
-	const mask = 3; // 1 for 2x2 (& 1), 3 for 4x4 (& 3), 7 for 8x8 (& 7)
+	const { matrix, mask } = getBayerConfig(bayerPreset);
 
 	for (let y = 0; y < height; y++) {
 		const rowOffset = y * width * 4;
@@ -862,12 +1167,11 @@ function createBmp(pixels: Uint8Array, width: number, height: number): ArrayBuff
 			}
 		}
 	}
-	// === BAYER DITHERING END ===
 
 	return buffer;
 }
 
-async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
+async function renderBmpFromSvg(svg: string, bayerPreset?: BayerPreset): Promise<ArrayBuffer> {
 	const renderStartMs = Date.now();
 	const wasmStartMs = Date.now();
 	await initializeWasm();
@@ -889,12 +1193,13 @@ async function renderBmpFromSvg(svg: string): Promise<ArrayBuffer> {
 
 	try {
 		const bmpStartMs = Date.now();
-		const bmp = createBmp(image.pixels, image.width, image.height);
+		const bmp = createBmp(image.pixels, image.width, image.height, bayerPreset);
 		const bmpMs = Date.now() - bmpStartMs;
 		console.log('[render] timing', {
 			wasmMs,
 			svgRenderMs,
 			bmpMs,
+			bayerPreset: bayerPreset ?? '4x4',
 			totalRenderMs: Date.now() - renderStartMs,
 		});
 		return bmp;
@@ -915,7 +1220,7 @@ function formatNotFoundText(
 	};
 
 	return [
-		'Not found. Try /testscreen.bmp or /debug.bmp',
+		'Not found. Try /testscreen.bmp, /horoscope.bmp, /sleep.bmp, /panels.json, /select-panel, /panel, or /debug.bmp',
 		'',
 		formatSection('URL PARAMETERS', queryEntries),
 		'',
@@ -941,6 +1246,11 @@ async function loadStoredReaderState(env: Env): Promise<StoredReaderState | null
 					lastCoverDataUri: parsed.lastCoverDataUri,
 					lastRenderedKey: parsed.lastRenderedKey,
 					recentExits: Array.isArray(parsed.recentExits) ? parsed.recentExits : [],
+					activePanel: parsed.activePanel,
+					global: parsed.global,
+					reader: parsed.reader,
+					horoscope: parsed.horoscope,
+					horoscopeCache: parsed.horoscopeCache,
 				};
 			} catch {
 				return null;
@@ -957,31 +1267,48 @@ async function saveStoredReaderState(env: Env, next: StoredReaderState): Promise
 	}
 }
 
+function corsHeaders(): Record<string, string> {
+	return {
+		'Access-Control-Allow-Origin': '*',
+		'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+		'Access-Control-Allow-Headers': 'Content-Type',
+	};
+}
+
 export default {
-	async fetch(request: Request, env: Env): Promise<Response> {
+	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+		if (request.method === 'OPTIONS') {
+			return new Response(null, { status: 204, headers: corsHeaders() });
+		}
+
 		const reqStartMs = Date.now();
 		const url = new URL(request.url);
 
 		const queryEntries = Array.from(url.searchParams.entries());
 		const bodyEntries: Array<[string, string]> = [];
 		const bodyMap: Record<string, string> = {};
+		let parsedJsonObj: Record<string, unknown> | null = null;
 		let rawBody = '';
 		let jsonParseFailed = false;
 
 		if (request.method !== 'GET' && request.method !== 'HEAD') {
 			rawBody = await request.text();
 		}
-		console.log('[payload]`', JSON.stringify({
-			method: request.method,
-			path: url.pathname,
-			query: Object.fromEntries(url.searchParams.entries()),
-			rawBody,
-			randomId: Math.random().toString(36).slice(2, 8),
-		}));
+		console.log(
+			'[payload]`',
+			JSON.stringify({
+				method: request.method,
+				path: url.pathname,
+				query: Object.fromEntries(url.searchParams.entries()),
+				rawBody,
+				randomId: Math.random().toString(36).slice(2, 8),
+			}),
+		);
 		if (rawBody.trim()) {
 			try {
 				const parsed = JSON.parse(rawBody);
 				if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+					parsedJsonObj = parsed as Record<string, unknown>;
 					for (const [k, v] of Object.entries(parsed)) {
 						const strVal = typeof v === 'object' ? JSON.stringify(v) : String(v);
 						bodyEntries.push([k, strVal]);
@@ -998,8 +1325,212 @@ export default {
 
 		const headerEntries = Array.from(request.headers.entries());
 		const cfTimezone = (request.cf as { timezone?: string } | undefined)?.timezone;
-		const tz = cleanTemplateValue(url.searchParams.get('tz')) || cfTimezone || 'UTC';
-		const { dateStr, timeStr } = formatPrettyDateTime(new Date(), tz);
+		const storedForConfig = await loadStoredReaderState(env);
+		const panelConfig = resolvePanelConfig(storedForConfig, cfTimezone);
+		const tz = cleanTemplateValue(url.searchParams.get('tz')) || panelConfig.global.timezone || 'UTC';
+		const { dateStr, timeStr, localIsoDate } = formatPrettyDateTime(new Date(), tz);
+		const bayerPreset = panelConfig.global.bayerMatrix;
+
+		if (url.pathname === '/panels.json') {
+			const currentActive = panelConfig.activePanel;
+			const items = [
+				{
+					id: 'reader',
+					title: currentActive === 'reader' ? '[Active] Reading Progress' : 'Reading Progress',
+					subtitle: 'Switches active panel to testscreen.bmp',
+					url: `${url.origin}/select-panel?panel=reader`,
+				},
+				{
+					id: 'horoscope',
+					title: currentActive === 'horoscope' ? '[Active] Daily Horoscope' : 'Daily Horoscope',
+					subtitle: 'Switches active panel to horoscope.bmp',
+					url: `${url.origin}/select-panel?panel=horoscope`,
+				},
+			];
+
+			return new Response(JSON.stringify({ items }), {
+				status: 200,
+				headers: {
+					...corsHeaders(),
+					'Cache-Control': 'no-store',
+					'Content-Type': 'application/json',
+				},
+			});
+		}
+
+		if (url.pathname === '/select-panel') {
+			const chosen: PanelId = url.searchParams.get('panel') === 'horoscope' ? 'horoscope' : 'reader';
+			const existing: StoredReaderState = storedForConfig ?? {
+				book: '',
+				percent: '',
+				endPercent: '',
+				ts: '',
+				updatedAt: new Date().toISOString(),
+				recentExits: [],
+			};
+
+			const updatedState: StoredReaderState = {
+				...existing,
+				updatedAt: new Date().toISOString(),
+				activePanel: chosen,
+				global: {
+					timezone: panelConfig.global.timezone,
+					bayerMatrix: panelConfig.global.bayerMatrix,
+				},
+				reader: {
+					showCover: panelConfig.reader.showCover,
+				},
+				horoscope: {
+					birthDate: panelConfig.horoscope.birthDate,
+					personalHeader: panelConfig.horoscope.personalHeader,
+					showSignDates: panelConfig.horoscope.showSignDates,
+				},
+			};
+			await saveStoredReaderState(env, updatedState);
+
+			const forwardUrl = new URL(request.url);
+			forwardUrl.pathname = chosen === 'horoscope' ? '/horoscope.bmp' : '/testscreen.bmp';
+			forwardUrl.searchParams.set('force', '1');
+			return await this.fetch(new Request(forwardUrl.toString(), request), env, ctx);
+		}
+
+		if (url.pathname === '/panel') {
+			if (request.method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						config: panelConfig,
+						readerState: storedForConfig,
+					}),
+					{
+						status: 200,
+						headers: {
+							...corsHeaders(),
+							'Cache-Control': 'no-store',
+							'Content-Type': 'application/json',
+						},
+					},
+				);
+			}
+
+			if (request.method !== 'POST') {
+				return new Response('Method not allowed', {
+					status: 405,
+					headers: { ...corsHeaders(), 'Cache-Control': 'no-store' },
+				});
+			}
+
+			if (jsonParseFailed) {
+				return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON body' }), {
+					status: 400,
+					headers: {
+						...corsHeaders(),
+						'Cache-Control': 'no-store',
+						'Content-Type': 'application/json',
+					},
+				});
+			}
+
+			const existing: StoredReaderState = storedForConfig ?? {
+				book: '',
+				percent: '',
+				endPercent: '',
+				ts: '',
+				updatedAt: new Date().toISOString(),
+				recentExits: [],
+			};
+
+			const requestedPanel =
+				(typeof parsedJsonObj?.activePanel === 'string' ? parsedJsonObj.activePanel : bodyMap.activePanel) ||
+				url.searchParams.get('activePanel') ||
+				existing.activePanel ||
+				'reader';
+			const nextActivePanel: PanelId = requestedPanel === 'horoscope' ? 'horoscope' : 'reader';
+
+			const gObj =
+				parsedJsonObj?.global && typeof parsedJsonObj.global === 'object'
+					? (parsedJsonObj.global as Record<string, unknown>)
+					: {};
+			const rObj =
+				parsedJsonObj?.reader && typeof parsedJsonObj.reader === 'object'
+					? (parsedJsonObj.reader as Record<string, unknown>)
+					: {};
+			const hObj =
+				parsedJsonObj?.horoscope && typeof parsedJsonObj.horoscope === 'object'
+					? (parsedJsonObj.horoscope as Record<string, unknown>)
+					: {};
+
+			const nextTimezone =
+				cleanTemplateValue(typeof gObj.timezone === 'string' ? gObj.timezone : bodyMap.timezone) ||
+				existing.global?.timezone ||
+				panelConfig.global.timezone;
+
+			const rawMatrixCandidate =
+				(typeof gObj.bayerMatrix === 'string' ? gObj.bayerMatrix : bodyMap.bayerMatrix) ||
+				existing.global?.bayerMatrix ||
+				'4x4';
+			const nextMatrix: BayerPreset =
+				rawMatrixCandidate === '2x2' || rawMatrixCandidate === '4x4' || rawMatrixCandidate === '8x8'
+					? rawMatrixCandidate
+					: '4x4';
+
+			const nextShowCover =
+				typeof rObj.showCover === 'boolean'
+					? rObj.showCover
+					: bodyMap.showCover !== undefined
+						? bodyMap.showCover === 'true' || bodyMap.showCover === '1'
+						: panelConfig.reader.showCover;
+
+			const nextBirthDate =
+				typeof hObj.birthDate === 'string'
+					? cleanTemplateValue(hObj.birthDate)
+					: bodyMap.birthDate !== undefined
+						? cleanTemplateValue(bodyMap.birthDate)
+						: panelConfig.horoscope.birthDate;
+
+			const nextPersonalHeader =
+				typeof hObj.personalHeader === 'string'
+					? cleanTemplateValue(hObj.personalHeader)
+					: bodyMap.personalHeader !== undefined
+						? cleanTemplateValue(bodyMap.personalHeader)
+						: panelConfig.horoscope.personalHeader;
+
+			const nextShowSignDates =
+				typeof hObj.showSignDates === 'boolean'
+					? hObj.showSignDates
+					: bodyMap.showSignDates !== undefined
+						? bodyMap.showSignDates === 'true' || bodyMap.showSignDates === '1'
+						: panelConfig.horoscope.showSignDates;
+
+			const merged: StoredReaderState = {
+				...existing,
+				updatedAt: new Date().toISOString(),
+				activePanel: nextActivePanel,
+				global: {
+					timezone: nextTimezone,
+					bayerMatrix: nextMatrix,
+				},
+				reader: {
+					showCover: nextShowCover,
+				},
+				horoscope: {
+					birthDate: nextBirthDate,
+					personalHeader: nextPersonalHeader || 'Personal Horoscope',
+					showSignDates: nextShowSignDates,
+				},
+			};
+
+			await saveStoredReaderState(env, merged);
+			const resolvedAfter = resolvePanelConfig(merged, cfTimezone);
+			return new Response(JSON.stringify({ ok: true, config: resolvedAfter }), {
+				status: 200,
+				headers: {
+					...corsHeaders(),
+					'Cache-Control': 'no-store',
+					'Content-Type': 'application/json',
+				},
+			});
+		}
 
 		if (url.pathname === '/state') {
 			if (request.method === 'GET') {
@@ -1090,6 +1621,11 @@ export default {
 				lastCoverDataUri: existing?.lastCoverDataUri,
 				lastRenderedKey: existing?.lastRenderedKey,
 				recentExits: history,
+				activePanel: existing?.activePanel,
+				global: existing?.global,
+				reader: existing?.reader,
+				horoscope: existing?.horoscope,
+				horoscopeCache: existing?.horoscopeCache,
 			};
 
 			await saveStoredReaderState(env, merged);
@@ -1115,7 +1651,7 @@ export default {
 					rawBody,
 					headerEntries,
 				});
-				const bmp = await renderBmpFromSvg(svg);
+				const bmp = await renderBmpFromSvg(svg, bayerPreset);
 				console.log('[debug.bmp] totalMs', Date.now() - reqStartMs);
 				return new Response(bmp, {
 					headers: {
@@ -1132,7 +1668,84 @@ export default {
 			}
 		}
 
-		if (url.pathname !== '/testscreen.bmp') {
+		const targetEndpoint =
+			url.pathname === '/sleep.bmp'
+				? panelConfig.activePanel === 'horoscope'
+					? '/horoscope.bmp'
+					: '/testscreen.bmp'
+				: url.pathname;
+
+		if (targetEndpoint === '/horoscope.bmp') {
+			try {
+				const birthDate =
+					cleanTemplateValue(url.searchParams.get('birthDate')) ||
+					cleanTemplateValue(bodyMap.birthDate) ||
+					panelConfig.horoscope.birthDate;
+				const personalHeader =
+					cleanTemplateValue(url.searchParams.get('header')) ||
+					cleanTemplateValue(bodyMap.personalHeader) ||
+					panelConfig.horoscope.personalHeader;
+				const showSignDatesParam = url.searchParams.get('showSignDates');
+				const showSignDates =
+					showSignDatesParam !== null
+						? showSignDatesParam !== '0' && showSignDatesParam !== 'false'
+						: panelConfig.horoscope.showSignDates;
+
+				const zodiac = getZodiacFromBirthDate(birthDate);
+				const forceRefresh = cleanTemplateValue(url.searchParams.get('force')) === '1';
+
+				const fetched = await fetchDailyHoroscope(
+					zodiac.sign,
+					localIsoDate,
+					storedForConfig?.horoscopeCache,
+					forceRefresh,
+				);
+
+				if (!fetched.fromCache && storedForConfig) {
+					await saveStoredReaderState(env, {
+						...storedForConfig,
+						updatedAt: new Date().toISOString(),
+						horoscopeCache: {
+							cacheKey: `${zodiac.sign.toLowerCase()}|||${localIsoDate}`,
+							readingDate: fetched.readingDate,
+							sign: zodiac.sign,
+							horoscope: fetched.horoscope,
+							fetchedAt: new Date().toISOString(),
+						},
+					});
+				}
+
+				const svg = buildHoroscopeScreenSvg({
+					dateStr,
+					timeStr,
+					personalHeader,
+					birthDate,
+					sign: zodiac.sign,
+					zodiacDates: zodiac.dates,
+					element: zodiac.element,
+					showSignDates,
+					readingDate: fetched.readingDate,
+					horoscopeText: fetched.horoscope,
+				});
+
+				const bmp = await renderBmpFromSvg(svg, bayerPreset);
+				console.log('[horoscope.bmp] 200 ok', { sign: zodiac.sign, totalMs: Date.now() - reqStartMs });
+				return new Response(bmp, {
+					headers: {
+						'Cache-Control': 'no-store',
+						'Content-Type': 'image/bmp',
+					},
+				});
+			} catch (error) {
+				console.error('Horoscope screen generation failed', { totalMs: Date.now() - reqStartMs, error });
+				return new Response('Horoscope screen generation failed', {
+					status: 502,
+					headers: { 'Cache-Control': 'no-store' },
+				});
+			}
+		}
+
+		if (targetEndpoint !== '/testscreen.bmp') {
 			return new Response(formatNotFoundText(queryEntries, bodyEntries, headerEntries), {
 				status: 404,
 				headers: {
@@ -1143,7 +1756,7 @@ export default {
 		}
 
 		try {
-			const stored = await loadStoredReaderState(env);
+			const stored = storedForConfig;
 
 			const directBook = cleanTemplateValue(
 				bodyMap.book ??
@@ -1188,13 +1801,11 @@ export default {
 
 			const percent = resolveDisplayPercent(effectivePercent, effectiveEndPercent);
 
-			// Return 503 so the e-reader keeps its existing /sleep.bmp when nothing changed.
-			// Any change to book, percent, or end_percent is considered a change and forces a download.
 			const forceDownload = cleanTemplateValue(url.searchParams.get('force')) === '1';
 			const normalizedPercent = percent !== null ? String(percent) : 'none';
 			const normalizedRawPercent = effectivePercent || 'none';
 			const normalizedEndPercent = effectiveEndPercent || 'none';
-			const currentRenderKey = `${effectiveBook}|${normalizedPercent}|${normalizedRawPercent}|${normalizedEndPercent}`;
+			const currentRenderKey = `${effectiveBook}|${normalizedPercent}|${normalizedRawPercent}|${normalizedEndPercent}|${bayerPreset}|${panelConfig.reader.showCover}`;
 			if (!forceDownload && stored?.lastRenderedKey && stored.lastRenderedKey === currentRenderKey) {
 				console.log('[testscreen.bmp] 503 unchanged', { totalMs: Date.now() - reqStartMs });
 				return new Response('Unchanged — skipping e-reader sleep screen download', {
@@ -1203,7 +1814,9 @@ export default {
 				});
 			}
 
-			const skipCover = cleanTemplateValue(url.searchParams.get('cover')) === '0';
+			const skipCoverParam = cleanTemplateValue(url.searchParams.get('cover'));
+			const skipCover =
+				skipCoverParam === '0' || (skipCoverParam === '' && !panelConfig.reader.showCover);
 			const coverResult: CoverFetchResult = skipCover
 				? { coverDataUri: null, coverStatus: null, fromCache: false, blackCover: false }
 				: await fetchBookCoverDataUri(
@@ -1214,7 +1827,6 @@ export default {
 					);
 
 			const bookKey = `${bookTitle.toLowerCase().trim()}|||${(bookAuthor || '').toLowerCase().trim()}`;
-			const nextRenderKey = `${effectiveBook}|${normalizedPercent}|${normalizedRawPercent}|${normalizedEndPercent}`;
 			const shouldPersistCover =
 				Boolean(coverResult.coverDataUri) &&
 				!coverResult.fromCache &&
@@ -1222,7 +1834,7 @@ export default {
 				!coverResult.blackCover &&
 				(coverResult.coverDataUri?.length ?? 0) <= MAX_CACHED_COVER_CHARS;
 
-			if (shouldPersistCover || (stored && stored.lastRenderedKey !== nextRenderKey)) {
+			if (shouldPersistCover || (stored && stored.lastRenderedKey !== currentRenderKey)) {
 				const baseState: StoredReaderState = stored ?? {
 					book: effectiveBook,
 					percent: effectivePercent,
@@ -1241,7 +1853,7 @@ export default {
 					lastCoverDataUri: shouldPersistCover
 						? (coverResult.coverDataUri ?? undefined)
 						: baseState.lastCoverDataUri,
-					lastRenderedKey: nextRenderKey,
+					lastRenderedKey: currentRenderKey,
 				});
 			}
 
@@ -1256,7 +1868,7 @@ export default {
 				blackCover: coverResult.blackCover,
 			});
 
-			const bmp = await renderBmpFromSvg(svg);
+			const bmp = await renderBmpFromSvg(svg, bayerPreset);
 			console.log('[testscreen.bmp] 200 ok', { totalMs: Date.now() - reqStartMs });
 			return new Response(bmp, {
 				headers: {
@@ -1276,7 +1888,7 @@ export default {
 				coverStatus: null,
 				blackCover: true,
 			});
-			const bmp = await renderBmpFromSvg(fallbackSvg);
+			const bmp = await renderBmpFromSvg(fallbackSvg, bayerPreset);
 			return new Response(bmp, {
 				headers: {
 					'Cache-Control': 'no-store',

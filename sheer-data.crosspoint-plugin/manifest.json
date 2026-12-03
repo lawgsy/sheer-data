@@ -1,8 +1,8 @@
 {
-  "name": "sheer-data",
+  "name": "almanac",
   "title": "Sheer Data",
-  "mount": "settings",
   "description": "A CrossPoint plugin that sheerly displays data on the screen.",
+  "author": "Lawgsy",
   "version": "0.1.0",
   "files": [
     "manifest.json",
